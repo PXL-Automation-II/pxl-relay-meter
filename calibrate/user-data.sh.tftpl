@@ -1,0 +1,24 @@
+#!/bin/bash
+# Prints every result line, prefixed CALIBRATION, to the console log.
+exec > >(tee -a /dev/console) 2>&1
+echo "CALIBRATION start $(date -u +%FT%TZ) $(curl -s -H "X-aws-ec2-metadata-token: $(curl -s -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' http://169.254.169.254/latest/api/token)" http://169.254.169.254/latest/meta-data/instance-type)"
+dnf install -y nodejs22 >/dev/null 2>&1 || dnf install -y nodejs >/dev/null 2>&1
+NODE=$(command -v node-22 || command -v node)
+echo "CALIBRATION node $($NODE --version) openssl $($NODE -p process.versions.openssl)"
+cat > /root/bench.mjs <<'BENCH'
+${bench}
+BENCH
+$NODE /root/bench.mjs | sed 's/^/CALIBRATION /'
+
+%{ if db_host != "" ~}
+dnf install -y postgresql17 >/dev/null 2>&1 || dnf install -y postgresql16 >/dev/null 2>&1
+export PGPASSWORD='${db_pass}' PGHOST='${db_host}' PGUSER=bench PGDATABASE=bench PGSSLMODE=require
+for i in $(seq 1 90); do pg_isready -q && break; sleep 10; done
+psql -qAt -c "CREATE EXTENSION IF NOT EXISTS pgcrypto" && echo "CALIBRATION db $(psql -qAt -c 'SHOW server_version')"
+for cost in 6 7 8 9 10; do
+  n=$(( cost <= 8 ? 40 : 10 ))
+  ms=$(psql -qAt -c "EXPLAIN (ANALYZE, FORMAT JSON) SELECT crypt('evt_' || g, gen_salt('bf', $cost)) FROM generate_series(1, $n) g" | grep -o '"Execution Time": [0-9.]*' | grep -o '[0-9.]*$')
+  echo "CALIBRATION seal cost=$cost n=$n total_ms=$ms per_seal_ms=$(awk "BEGIN{printf \"%.1f\", $ms/$n}")"
+done
+%{ endif ~}
+echo "CALIBRATION done $(date -u +%FT%TZ)"
