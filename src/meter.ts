@@ -1,6 +1,6 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { Budget, type Kind } from "./budget.ts";
-import { privateAllowedFor, type Config } from "./config.ts";
+import { reachFor, type Config } from "./config.ts";
 import { deliveryBody, deliveryHeaders, RESPONSE_START_BYTES } from "./delivery.ts";
 import { Gates } from "./gates.ts";
 import { checkHostAtRegistration, postChecked } from "./http.ts";
@@ -82,8 +82,10 @@ export async function createMeter(o: MeterOptions): Promise<Meter> {
   const rounds = o.roundsPerUnit ?? ROUNDS_PER_UNIT;
   const sealCost = o.sealCost ?? SEAL_COST;
   const instance = o.instanceType ?? (await instanceType());
-  // Only a local development run (APP_ENV=dev and not on EC2) goes without the speed limits.
-  const gates = new Gates(!(c.appEnv === "dev" && instance === "unknown"));
+  // A local development run (APP_ENV=dev and not on EC2) goes without the speed limits and may
+  // also reach loopback addresses (local test receivers).
+  const localDev = c.appEnv === "dev" && instance === "unknown";
+  const gates = new Gates(!localDev);
   const pool = new WorkPool();
   const reports = new ServiceReports();
   const budget = new Budget({
@@ -150,7 +152,7 @@ export async function createMeter(o: MeterOptions): Promise<Meter> {
       headers: deliveryHeaders(r, body, attemptProof, setup(), Math.floor(now() / 1000)),
       body,
       timeoutMs: c.deliveryTimeoutMs,
-      allowPrivateTargets: privateAllowedFor(url, c.allowedPrivateTarget),
+      reach: reachFor(url, c.allowedPrivateTarget, localDev),
       maxBodyBytes: RESPONSE_START_BYTES,
     });
     return ok({
@@ -173,7 +175,7 @@ export async function createMeter(o: MeterOptions): Promise<Meter> {
 
   async function checkUrl(b: Record<string, unknown>): Promise<Answer> {
     const url = httpUrl(b["url"]);
-    const address = await checkHostAtRegistration(url, privateAllowedFor(url, c.allowedPrivateTarget));
+    const address = await checkHostAtRegistration(url, reachFor(url, c.allowedPrivateTarget, localDev));
     return ok(address === undefined ? { allowed: true } : { allowed: false, address });
   }
 

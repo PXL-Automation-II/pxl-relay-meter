@@ -19,7 +19,9 @@ docker run -d --name meter --network host --restart unless-stopped \
 ```
 
 `--network host` puts the meter on the machine's own `127.0.0.1:8787`, where `api` and
-`deliverer` reach it.
+`deliverer` reach it. On a laptop (Docker Desktop) publish it on loopback instead:
+`-e METER_HOST=0.0.0.0 -p 127.0.0.1:8787:8787 -e APP_ENV=dev`. A local development run
+(`APP_ENV=dev`, off EC2) has no speed limits and may also reach loopback test receivers.
 
 | Setting | Meaning |
 | --- | --- |
@@ -30,6 +32,7 @@ docker run -d --name meter --network host --restart unless-stopped \
 | `ALLOWED_PRIVATE_TARGET` | `host:port` of the student's test receiver: the one internal address deliveries may go to |
 | `DELIVERY_TIMEOUT_MS` | 100 to 60000, default 10000 |
 | `METER_PORT` | default 8787 |
+| `METER_HOST` | `127.0.0.1` (default) or `0.0.0.0` inside a container published on the host's loopback |
 
 ## Develop
 

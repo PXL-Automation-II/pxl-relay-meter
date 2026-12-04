@@ -1,7 +1,7 @@
 import { lookup as dnsLookup, type LookupAddress } from "node:dns";
 import { isIP } from "node:net";
 import { Agent, fetch, type Dispatcher } from "undici";
-import { addressAllowed } from "./addresses.ts";
+import { addressAllowed, type Reach } from "./addresses.ts";
 
 // Outgoing HTTP with SSRF protection at connect time: the address check sits in the DNS
 // lookup the connection itself uses, so the checked address is the one connected to
@@ -19,11 +19,11 @@ export class AddressNotAllowedError extends Error {
 
 type LookupCallback = (err: Error | null, address: string | LookupAddress[], family?: number) => void;
 
-function checkedLookup(allowPrivateTargets: boolean) {
+function checkedLookup(reach: Reach) {
   return (hostname: string, options: { all?: boolean; family?: number }, cb: LookupCallback) => {
     dnsLookup(hostname, { family: options.family ?? 0, all: true }, (err, addresses) => {
       if (err) return cb(err, []);
-      const bad = addresses.find((a) => !addressAllowed(a.address, allowPrivateTargets));
+      const bad = addresses.find((a) => !addressAllowed(a.address, reach));
       if (bad) return cb(new AddressNotAllowedError(bad.address), []);
       if (options.all) return cb(null, addresses);
       const first = addresses[0]!;
@@ -32,21 +32,21 @@ function checkedLookup(allowPrivateTargets: boolean) {
   };
 }
 
-const agents = new Map<boolean, Dispatcher>();
+const agents = new Map<Reach, Dispatcher>();
 
-function agentFor(allowPrivateTargets: boolean): Dispatcher {
-  let a = agents.get(allowPrivateTargets);
+function agentFor(reach: Reach): Dispatcher {
+  let a = agents.get(reach);
   if (!a) {
-    a = new Agent({ connect: { lookup: checkedLookup(allowPrivateTargets) } as never });
-    agents.set(allowPrivateTargets, a);
+    a = new Agent({ connect: { lookup: checkedLookup(reach) } as never });
+    agents.set(reach, a);
   }
   return a;
 }
 
 /** Throws AddressNotAllowedError for an IP-literal host that isn't allowed. */
-export function checkLiteralHost(url: URL, allowPrivateTargets: boolean): void {
+export function checkLiteralHost(url: URL, reach: Reach): void {
   const host = url.hostname.replace(/^\[|\]$/g, "");
-  if (isIP(host) && !addressAllowed(host, allowPrivateTargets)) throw new AddressNotAllowedError(host);
+  if (isIP(host) && !addressAllowed(host, reach)) throw new AddressNotAllowedError(host);
 }
 
 export interface PostResult {
@@ -79,17 +79,17 @@ async function readStart(body: ReadableStream<Uint8Array> | null, max: number): 
 
 export async function postChecked(
   url: string,
-  opts: { headers: Record<string, string>; body: string; timeoutMs: number; allowPrivateTargets: boolean; maxBodyBytes: number },
+  opts: { headers: Record<string, string>; body: string; timeoutMs: number; reach: Reach; maxBodyBytes: number },
 ): Promise<PostResult> {
   try {
-    checkLiteralHost(new URL(url), opts.allowPrivateTargets);
+    checkLiteralHost(new URL(url), opts.reach);
     const res = await fetch(url, {
       method: "POST",
       headers: opts.headers,
       body: opts.body,
       redirect: "manual",
       signal: AbortSignal.timeout(opts.timeoutMs),
-      dispatcher: agentFor(opts.allowPrivateTargets),
+      dispatcher: agentFor(opts.reach),
     });
     const bodyStart = await readStart(res.body as ReadableStream<Uint8Array> | null, opts.maxBodyBytes).catch(() => "");
     return { status: res.status, headers: res.headers as unknown as Headers, bodyStart };
@@ -106,10 +106,10 @@ export async function postChecked(
  * At registration: refuses a URL whose host is, or resolves to, an address that isn't
  * allowed. A host that doesn't resolve (yet) is accepted; delivery time checks again.
  */
-export async function checkHostAtRegistration(url: URL, allowPrivateTargets: boolean): Promise<string | undefined> {
+export async function checkHostAtRegistration(url: URL, reach: Reach): Promise<string | undefined> {
   const host = url.hostname.replace(/^\[|\]$/g, "");
-  if (isIP(host)) return addressAllowed(host, allowPrivateTargets) ? undefined : host;
+  if (isIP(host)) return addressAllowed(host, reach) ? undefined : host;
   const addresses = await new Promise<LookupAddress[]>((resolve) =>
     dnsLookup(host, { all: true }, (err, a) => resolve(err ? [] : a)));
-  return addresses.find((a) => !addressAllowed(a.address, allowPrivateTargets))?.address;
+  return addresses.find((a) => !addressAllowed(a.address, reach))?.address;
 }

@@ -175,3 +175,14 @@ describe("the other calls", () => {
     expect((await call("POST", "/v1/linkcheck", { url: "https://example.com/" })).body).toMatchObject({ kind: "unavailable" });
   });
 });
+
+describe("a local development run (APP_ENV=dev, off EC2)", () => {
+  it("may also reach loopback test receivers, never link-local or other private ranges", async () => {
+    const rcv = await receiver();
+    const { call } = await meter({ APP_ENV: "dev" }, "unknown");
+    const r = await call("POST", "/v1/send", { ...(await event()), url: `http://127.0.0.1:${rcv.port}/hook` });
+    expect(r.body).toMatchObject({ status: 200 });
+    expect((await call("POST", "/v1/check-url", { url: "http://10.0.0.1/" })).body).toEqual({ allowed: false, address: "10.0.0.1" });
+    expect((await call("POST", "/v1/check-url", { url: "http://169.254.169.254/" })).body).toMatchObject({ allowed: false });
+  });
+});

@@ -1,3 +1,5 @@
+import type { Reach } from "./addresses.ts";
+
 // The meter's settings (contract section 6), read from the environment at startup.
 
 export interface Config {
@@ -9,6 +11,8 @@ export interface Config {
   allowedPrivateTarget?: string;
   deliveryTimeoutMs: number;
   port: number;
+  /** 127.0.0.1 on EC2 (host network); 0.0.0.0 only inside a container published as -p 127.0.0.1:8787:8787. */
+  host: string;
 }
 
 export function readConfig(env: Record<string, string | undefined> = process.env): Config {
@@ -28,6 +32,7 @@ export function readConfig(env: Record<string, string | undefined> = process.env
     allowedPrivateTarget: target,
     deliveryTimeoutMs: timeout,
     port,
+    host: env["METER_HOST"] === "0.0.0.0" ? "0.0.0.0" : "127.0.0.1",
   };
 }
 
@@ -38,7 +43,16 @@ export function parseTarget(t: string): { host: string; port: string } | undefin
   return { host: m[1]!.toLowerCase().replace(/^\[|\]$/g, ""), port: String(Number(m[2])) };
 }
 
-/** Whether a delivery to `url` may go to a private address: only to the one allowed target. */
+/**
+ * What a delivery to `url` may reach: private addresses only for the one allowed target;
+ * in a local development run (off EC2) also loopback, for local test receivers.
+ */
+export function reachFor(url: URL, target: string | undefined, localDev: boolean): Reach {
+  if (privateAllowedFor(url, target)) return "private";
+  return localDev ? "loopback" : "public";
+}
+
+/** Whether `url` is the one allowed private target (host and port). */
 export function privateAllowedFor(url: URL, target: string | undefined): boolean {
   if (!target) return false;
   const t = parseTarget(target);

@@ -63,7 +63,32 @@ export function classifyAddress(ip: string): AddressClass {
   return "public";
 }
 
-export function addressAllowed(ip: string, allowPrivateTargets: boolean): boolean {
+/**
+ * What a request may reach besides public addresses:
+ * - "public": nothing else;
+ * - "private": private ranges and loopback (only for the one ALLOWED_PRIVATE_TARGET);
+ * - "loopback": loopback only (a local development run off EC2, for local test receivers).
+ * Blocked addresses are never allowed.
+ */
+export type Reach = "public" | "private" | "loopback";
+
+const loop = new BlockList();
+loop.addSubnet("127.0.0.0", 8, "ipv4");
+loop.addAddress("::1", "ipv6");
+
+export function isLoopback(ip: string): boolean {
+  const bare = ip.replace(/^\[|\]$/g, "");
+  const family = isIP(bare);
+  if (family === 6) {
+    const v4 = embeddedIpv4(bare);
+    if (v4) return isLoopback(v4);
+  }
+  return family !== 0 && loop.check(bare, family === 4 ? "ipv4" : "ipv6");
+}
+
+export function addressAllowed(ip: string, reach: Reach): boolean {
   const c = classifyAddress(ip);
-  return c === "public" || (c === "private" && allowPrivateTargets);
+  if (c === "public") return true;
+  if (c === "blocked") return false;
+  return reach === "private" || (reach === "loopback" && isLoopback(ip));
 }
