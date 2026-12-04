@@ -2,8 +2,10 @@
 # one unit of PBKDF2 work takes on one vCPU of a t3.small (x86) and a t4g.small (ARM), and how
 # long the database's seal (pgcrypto bcrypt) takes on a db.t4g.micro at several costs.
 # CPU only, no network load. Each instance prints its results to its console log, read with
-#   aws ec2 get-console-output --profile pxl-relay --instance-id <id> --latest --output text
-# Run in G99 (profile pxl-relay) for about 20 minutes, then terraform destroy.
+#   aws ec2 get-console-output --instance-id <id> --latest --output text
+# G99 can't run it (its organisation policy denies EC2), so it runs in the spare Learner Lab
+# account (credentials from get-aws-creds.cmd in profile default) for about 20 minutes, then
+# terraform destroy.
 
 terraform {
   required_version = ">= 1.10"
@@ -14,9 +16,24 @@ terraform {
 }
 
 variable "profile" {
-  description = "AWS CLI profile: pxl-relay (G99), never default"
+  description = "AWS CLI profile with the Learner Lab keys (get-aws-creds.cmd writes them to default)"
   type        = string
-  default     = "pxl-relay"
+  default     = "default"
+}
+
+variable "expected_account" {
+  description = "The spare Learner Lab account: the stack refuses to run anywhere else"
+  type        = string
+  default     = "803038926831"
+}
+
+data "aws_caller_identity" "current" {
+  lifecycle {
+    postcondition {
+      condition     = self.account_id == var.expected_account
+      error_message = "These credentials are not the spare lab account ${var.expected_account}."
+    }
+  }
 }
 
 provider "aws" {
@@ -48,6 +65,7 @@ data "aws_ssm_parameter" "al2023" {
 }
 
 resource "aws_security_group" "bench" {
+  depends_on  = [data.aws_caller_identity.current]
   name        = "pxl-relay-calibrate-bench"
   description = "Calibration instances: outbound only"
   vpc_id      = data.aws_vpc.default.id
