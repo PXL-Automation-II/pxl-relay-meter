@@ -59,6 +59,22 @@ data "aws_subnets" "default" {
   }
 }
 
+# The instances: us-east-1e offers neither t3 nor t4g, so they go in the first other zone.
+data "aws_subnets" "bench" {
+  filter {
+    name   = "vpc-id"
+    values = [data.aws_vpc.default.id]
+  }
+  filter {
+    name   = "default-for-az"
+    values = ["true"]
+  }
+  filter {
+    name   = "availability-zone"
+    values = ["us-east-1a", "us-east-1b", "us-east-1c", "us-east-1d", "us-east-1f"]
+  }
+}
+
 data "aws_ssm_parameter" "al2023" {
   for_each = { x86 = "x86_64", arm = "arm64" }
   name     = "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-${each.value}"
@@ -129,7 +145,7 @@ resource "aws_instance" "bench" {
   for_each                             = local.instances
   ami                                  = data.aws_ssm_parameter.al2023[each.value.ami].value
   instance_type                        = each.value.type
-  subnet_id                            = data.aws_subnets.default.ids[0]
+  subnet_id                            = sort(data.aws_subnets.bench.ids)[0]
   vpc_security_group_ids               = [aws_security_group.bench.id]
   instance_initiated_shutdown_behavior = "stop"
   metadata_options {
