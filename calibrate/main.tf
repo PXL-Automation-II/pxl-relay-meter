@@ -3,7 +3,7 @@
 # long the database's seal (pgcrypto bcrypt) takes on a db.t4g.micro at several costs.
 # CPU only, no network load. Each instance prints its results to its console log, read with
 #   aws ec2 get-console-output --instance-id <id> --latest --output text
-# G99 can't run it (its organisation policy denies EC2), so it runs in the spare Learner Lab
+# G99 can't run it (its organisation policy denies EC2), so it runs in a Learner Lab
 # account (credentials from get-aws-creds.cmd in profile default) for about 20 minutes, then
 # terraform destroy.
 
@@ -22,16 +22,16 @@ variable "profile" {
 }
 
 variable "expected_account" {
-  description = "The spare Learner Lab account: the stack refuses to run anywhere else"
+  description = "The Learner Lab account it runs in: the stack refuses to run anywhere else"
   type        = string
-  default     = "803038926831"
+  default     = "725059112739"
 }
 
 data "aws_caller_identity" "current" {
   lifecycle {
     postcondition {
       condition     = self.account_id == var.expected_account
-      error_message = "These credentials are not the spare lab account ${var.expected_account}."
+      error_message = "These credentials are not the lab account ${var.expected_account}."
     }
   }
 }
