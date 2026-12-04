@@ -43,16 +43,42 @@ export class RateGate {
     return Math.ceil(((1 - this.tokens) / this.ratePerSecond) * 1000);
   }
 
-  /** Waits for a token, first come first served; resolves with the ms waited. */
-  take(): Promise<number> {
-    const started = this.now();
+  /**
+   * Waits for a token, first come first served; resolves with true once it has one. It gives up
+   * (false, nothing taken) after `maxWaitMs`, in the queue or at its turn, and when `signal` is
+   * aborted; the callers behind it then move up.
+   */
+  take(o: { maxWaitMs?: number; signal?: AbortSignal } = {}): Promise<boolean> {
+    const giveUpAt = o.maxWaitMs === undefined ? Infinity : this.now() + Math.max(0, o.maxWaitMs);
+    let gaveUp = false;
     const turn = this.tail.then(async () => {
-      for (let wait = this.tryTake(); wait > 0; wait = this.tryTake()) {
+      for (;;) {
+        if (gaveUp || o.signal?.aborted) return false;
+        const wait = this.tryTake();
+        if (wait === 0) return true;
+        if (this.now() + wait > giveUpAt) return false;
         await new Promise((r) => setTimeout(r, wait));
       }
     });
-    this.tail = turn;
-    return turn.then(() => this.now() - started);
+    this.tail = turn.then(() => undefined);
+    if (giveUpAt === Infinity && !o.signal) return turn;
+    return new Promise<boolean>((resolve) => {
+      const quit = () => {
+        gaveUp = true;
+        done();
+        resolve(false);
+      };
+      const timer = giveUpAt === Infinity ? undefined : setTimeout(quit, giveUpAt - this.now());
+      const done = () => {
+        clearTimeout(timer);
+        o.signal?.removeEventListener("abort", quit);
+      };
+      o.signal?.addEventListener("abort", quit, { once: true });
+      void turn.then((took) => {
+        done();
+        resolve(took);
+      });
+    });
   }
 }
 

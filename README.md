@@ -30,9 +30,20 @@ docker run -d --name meter --network host --restart unless-stopped \
 | `LINKCHECK_URL` | the lecturer's linkcheck |
 | `APP_ENV` | `prod`; `dev` off EC2 switches the speed limits off |
 | `ALLOWED_PRIVATE_TARGET` | `host:port` of the student's test receiver: the one internal address deliveries may go to |
-| `DELIVERY_TIMEOUT_MS` | 100 to 60000, default 10000 |
+| `DELIVERY_TIMEOUT_MS` | per attempt, a whole number from 100 to 10000, default 10000: the same value as the `deliverer`'s. Anything else stops the meter at startup |
 | `METER_PORT` | default 8787 |
 | `METER_HOST` | `127.0.0.1` (default) or `0.0.0.0` inside a container published on the host's loopback |
+
+## Limits on a call
+
+- `POST /v1/send` spends at most 15 s before the request goes out: the budget lease, the
+  speed limit and the wait for the work pool. Beyond that it answers `429` with reason `rate`
+  and `retry_after_s` 5, sends nothing and gives the budget back. One attempt then takes at
+  most about 15 s plus `DELIVERY_TIMEOUT_MS`, inside the deliverer's SQS visibility timeout
+  (`DELIVERY_TIMEOUT_MS` + 30 s), so a message can't come back while its attempt is still on
+  its way. A caller that hangs up before the request goes out also gets nothing sent.
+- `POST /v1/linkcheck` takes `timeout_ms` as a whole number from 100 to 30000, default 5000
+  when left out. Any other value is refused with `400` (before 0.3.2 it quietly became 5000).
 
 ## Develop
 

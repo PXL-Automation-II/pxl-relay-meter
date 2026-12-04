@@ -7,11 +7,24 @@ import { checkHostAtRegistration, postChecked } from "./http.ts";
 import { linkcheck } from "./linkcheck.ts";
 import { buildSetupReport, instanceType, ServiceReports } from "./setup.ts";
 import { compareVersions, METER_VERSION } from "./version.ts";
-import { computeProof, computeSeal, PROOF_PATTERN, ROUNDS_PER_UNIT, SEAL_COST, WorkPool } from "./work.ts";
+import { computeProof, computeSeal, PROOF_PATTERN, ROUNDS_PER_UNIT, SEAL_COST, WaitGivenUp, WorkPool } from "./work.ts";
 
 // The meter's HTTP API for the student's code (contract section 2), on 127.0.0.1 only.
 
 export const MAX_BODY_BYTES = 1024 * 1024;
+
+/**
+ * The most a send may spend before its request goes out: the budget lease, the speed limit and
+ * the wait for the work pool (not the work itself). Beyond it the meter answers 429 "rate" and
+ * sends nothing, so one attempt takes at most about this plus DELIVERY_TIMEOUT_MS and stays inside
+ * the deliverer's SQS visibility timeout (DELIVERY_TIMEOUT_MS + 30 s): a message never comes back
+ * while its attempt is still on its way.
+ */
+export const PRE_SEND_LIMIT_MS = 15_000;
+/** retry_after_s of a send given up at PRE_SEND_LIMIT_MS. */
+export const BUSY_RETRY_AFTER_S = 5;
+/** POST /v1/linkcheck: timeout_ms when the call leaves it out, and its range. */
+export const LINKCHECK_TIMEOUT = { default: 5000, min: 100, max: 30_000 } as const;
 const ID_PATTERN = /^[\x21-\x7e]{1,200}$/;
 
 export interface MeterOptions {
@@ -19,6 +32,8 @@ export interface MeterOptions {
   /** For tests: the rounds per unit and the seal cost (the image always uses the fixed numbers). */
   roundsPerUnit?: { intake: number; attempt: number };
   sealCost?: number;
+  /** For tests: PRE_SEND_LIMIT_MS. */
+  preSendLimitMs?: number;
   instanceType?: string;
   fetchImpl?: typeof fetch;
   now?: () => number;
@@ -81,6 +96,7 @@ export async function createMeter(o: MeterOptions): Promise<Meter> {
   const now = o.now ?? Date.now;
   const rounds = o.roundsPerUnit ?? ROUNDS_PER_UNIT;
   const sealCost = o.sealCost ?? SEAL_COST;
+  const preSendLimitMs = o.preSendLimitMs ?? PRE_SEND_LIMIT_MS;
   const instance = o.instanceType ?? (await instanceType());
   // A local development run (APP_ENV=dev and not on EC2) goes without the speed limits and may
   // also reach loopback addresses (local test receivers).
@@ -107,7 +123,9 @@ export async function createMeter(o: MeterOptions): Promise<Meter> {
     return ok({ proof, waited_ms: now() - started });
   }
 
-  async function send(b: Record<string, unknown>): Promise<Answer> {
+  /** `gone` is aborted when the caller hangs up: then nothing is sent. */
+  async function send(b: Record<string, unknown>, gone: AbortSignal): Promise<Answer> {
+    const arrived = now();
     const url = httpUrl(b["url"]);
     const eventId = str(b, "event_id", ID_PATTERN);
     const acceptedAt = new Date(str(b, "accepted_at"));
@@ -141,11 +159,27 @@ export async function createMeter(o: MeterOptions): Promise<Meter> {
       }
     }
 
+    // Too long a wait, or a caller that has gone: nothing is sent and the budget goes back.
+    const left = () => preSendLimitMs - (now() - arrived);
+    const giveUp = (): Answer => {
+      for (const k of taken) budget.giveBack(k);
+      return tooMany("rate", BUSY_RETRY_AFTER_S);
+    };
     const started = now();
-    await gates.deliveries?.take();
+    if (gates.deliveries && !(await gates.deliveries.take({ maxWaitMs: left(), signal: gone }))) return giveUp();
     const workStarted = now();
-    const attemptProof = await pool.run(() => computeProof("attempt", eventId, r.requestNumber, rounds.attempt));
+    let attemptProof: string;
+    try {
+      attemptProof = await pool.run(
+        () => computeProof("attempt", eventId, r.requestNumber, rounds.attempt),
+        { maxWaitMs: left(), signal: gone },
+      );
+    } catch (err) {
+      if (err instanceof WaitGivenUp) return giveUp();
+      throw err;
+    }
     const workMs = now() - workStarted;
+    if (gone.aborted) return giveUp();
     const body = deliveryBody(r);
     const sendStarted = now();
     const res = await postChecked(r.url, {
@@ -181,8 +215,13 @@ export async function createMeter(o: MeterOptions): Promise<Meter> {
 
   async function check(b: Record<string, unknown>): Promise<Answer> {
     const url = httpUrl(b["url"]);
+    // Left out: the default. Given: a whole number in range, as the relay's settings require of
+    // LINKCHECK_TIMEOUT_MS; anything else is refused rather than quietly replaced.
     const t = b["timeout_ms"];
-    const timeoutMs = typeof t === "number" && t >= 100 && t <= 30_000 ? t : 5000;
+    if (t !== undefined && !(Number.isInteger(t) && (t as number) >= LINKCHECK_TIMEOUT.min && (t as number) <= LINKCHECK_TIMEOUT.max)) {
+      throw new BadRequest(`timeout_ms must be a whole number from ${LINKCHECK_TIMEOUT.min} to ${LINKCHECK_TIMEOUT.max}`);
+    }
+    const timeoutMs = t === undefined ? LINKCHECK_TIMEOUT.default : (t as number);
     // The one ALLOWED_PRIVATE_TARGET is acceptable without asking the lecturer's linkcheck: its
     // rules refuse http://, IP addresses and private ranges, which is exactly what that target is.
     if (privateAllowedFor(url, c.allowedPrivateTarget)) return ok({ kind: "acceptable", duration_ms: 0 });
@@ -207,7 +246,7 @@ export async function createMeter(o: MeterOptions): Promise<Meter> {
     });
   }
 
-  async function route(req: IncomingMessage): Promise<Answer> {
+  async function route(req: IncomingMessage, gone: AbortSignal): Promise<Answer> {
     const path = (req.url ?? "/").split("?")[0];
     const key = `${req.method} ${path}`;
     switch (key) {
@@ -220,7 +259,7 @@ export async function createMeter(o: MeterOptions): Promise<Meter> {
         return ok(setup().report);
       }
       case "POST /v1/intake": return intake(await readJson(req));
-      case "POST /v1/send": return send(await readJson(req));
+      case "POST /v1/send": return send(await readJson(req), gone);
       case "POST /v1/seal": return seal(await readJson(req));
       case "POST /v1/check-url": return checkUrl(await readJson(req));
       case "POST /v1/linkcheck": return check(await readJson(req));
@@ -229,7 +268,12 @@ export async function createMeter(o: MeterOptions): Promise<Meter> {
   }
 
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
-    route(req)
+    // The response closes before it was written: the caller hung up (its own timeout, a restart).
+    const gone = new AbortController();
+    res.on("close", () => {
+      if (!res.writableFinished) gone.abort();
+    });
+    route(req, gone.signal)
       .catch((err: unknown): Answer => err instanceof BadRequest
         ? { status: 400, body: { error: err.message } }
         : { status: 500, body: { error: (err as Error).message } })

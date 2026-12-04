@@ -84,8 +84,12 @@ export class WorkPool {
     return { size: this.size, active: this.active, queued: this.waiting.length };
   }
 
-  async run<T>(fn: () => Promise<T>): Promise<T> {
-    if (this.active >= this.size) await new Promise<void>((r) => this.waiting.push(r));
+  /**
+   * Runs `fn` when a place is free. Waiting for the place gives up with WaitGivenUp after
+   * `maxWaitMs` or when `signal` is aborted; work that has started always finishes.
+   */
+  async run<T>(fn: () => Promise<T>, o: { maxWaitMs?: number; signal?: AbortSignal } = {}): Promise<T> {
+    if (this.active >= this.size) await this.place(o);
     else this.active++;
     try {
       return await fn();
@@ -95,4 +99,32 @@ export class WorkPool {
       else this.active--;
     }
   }
+
+  /** Waits in line for a place, handed over by the work before it. */
+  private place(o: { maxWaitMs?: number; signal?: AbortSignal }): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      if (o.signal?.aborted) return reject(new WaitGivenUp("the caller has gone"));
+      const quit = (why: string) => () => {
+        const i = this.waiting.indexOf(handOver);
+        if (i >= 0) this.waiting.splice(i, 1);
+        done();
+        reject(new WaitGivenUp(why));
+      };
+      const onAbort = quit("the caller has gone");
+      const timer = o.maxWaitMs === undefined ? undefined : setTimeout(quit(`no place within ${o.maxWaitMs} ms`), Math.max(0, o.maxWaitMs));
+      const done = () => {
+        clearTimeout(timer);
+        o.signal?.removeEventListener("abort", onAbort);
+      };
+      const handOver = () => {
+        done();
+        resolve();
+      };
+      o.signal?.addEventListener("abort", onAbort, { once: true });
+      this.waiting.push(handOver);
+    });
+  }
 }
+
+/** A wait for the work pool given up: nothing ran. */
+export class WaitGivenUp extends Error {}

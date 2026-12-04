@@ -15,14 +15,29 @@ export interface Config {
   host: string;
 }
 
+/** Per attempt, as the deliverer's DELIVERY_TIMEOUT_MS (SPEC sections 10 and 11): the meter gets the same value. */
+export const DELIVERY_TIMEOUT_RANGE = { min: 100, max: 10_000 } as const;
+
+/** A whole number within `range`, read as the relay's own settings read it; `fallback` when unset. */
+function wholeNumber(
+  env: Record<string, string | undefined>, name: string, fallback: number, range: { min: number; max: number },
+): number {
+  const raw = env[name]?.trim();
+  if (raw === undefined || raw === "") return fallback;
+  const n = /^\d+$/.test(raw) ? Number(raw) : Number.NaN;
+  if (!(n >= range.min && n <= range.max)) {
+    throw new Error(`${name} must be a whole number from ${range.min} to ${range.max}, got "${raw}"`);
+  }
+  return n;
+}
+
 export function readConfig(env: Record<string, string | undefined> = process.env): Config {
   const target = env["ALLOWED_PRIVATE_TARGET"]?.trim() || undefined;
   if (target !== undefined && parseTarget(target) === undefined) {
     throw new Error(`ALLOWED_PRIVATE_TARGET must be host:port, got "${target}"`);
   }
-  const timeout = Number(env["DELIVERY_TIMEOUT_MS"] ?? 10_000);
+  const timeout = wholeNumber(env, "DELIVERY_TIMEOUT_MS", 10_000, DELIVERY_TIMEOUT_RANGE);
   const port = Number(env["METER_PORT"] ?? 8787);
-  if (!(timeout >= 100 && timeout <= 60_000)) throw new Error("DELIVERY_TIMEOUT_MS must be 100 to 60000");
   if (!Number.isInteger(port) || port < 0 || port > 65_535) throw new Error("METER_PORT must be a port number");
   return {
     receiverKey: env["RECEIVER_KEY"] || undefined,

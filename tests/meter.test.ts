@@ -50,12 +50,16 @@ async function receiver(status = 200) {
   return { port, got };
 }
 
-async function meter(env: Record<string, string>, instanceType = "t3.small"): Promise<{ m: Meter; call: (method: string, path: string, body?: unknown) => Promise<{ status: number; body: any }> }> {
-  const m = await createMeter({ config: readConfig({ APP_ENV: "prod", ...env }), roundsPerUnit: ROUNDS, sealCost: 4, instanceType });
+type Call = (method: string, path: string, body?: unknown, signal?: AbortSignal) => Promise<{ status: number; body: any }>;
+
+async function meter(env: Record<string, string>, instanceType = "t3.small", preSendLimitMs?: number): Promise<{ m: Meter; call: Call }> {
+  const m = await createMeter({
+    config: readConfig({ APP_ENV: "prod", ...env }), roundsPerUnit: ROUNDS, sealCost: 4, instanceType, preSendLimitMs,
+  });
   const port = await listen(m.server);
-  const call = async (method: string, path: string, body?: unknown) => {
+  const call = async (method: string, path: string, body?: unknown, signal?: AbortSignal) => {
     const res = await fetch(`http://127.0.0.1:${port}${path}`, {
-      method, headers: { "content-type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body),
+      method, headers: { "content-type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body), signal,
     });
     return { status: res.status, body: await res.json() };
   };
@@ -138,6 +142,33 @@ describe("send", () => {
     expect(m.budget.view().attempts.stock).toBe(100); // the attempt was given back
   });
 
+  it("sends nothing after waiting longer than the pre-send limit: 429 rate, the budget given back", async () => {
+    const rcv = await receiver();
+    const s = await services({}, { deliveries_per_s: 1 }); // one token a second
+    const { m, call } = await meter({ SERVICES_URL: s.url, RECEIVER_KEY: "k", ALLOWED_PRIVATE_TARGET: `127.0.0.1:${rcv.port}` }, "t3.small", 200);
+    const url = `http://127.0.0.1:${rcv.port}/hook`;
+    expect((await call("POST", "/v1/send", { ...(await event("evt_1")), url })).body).toMatchObject({ status: 200 });
+    const started = Date.now();
+    const r = await call("POST", "/v1/send", { ...(await event("evt_2")), url });
+    expect(r).toMatchObject({ status: 429, body: { reason: "rate", retry_after_s: 5 } });
+    expect(Date.now() - started).toBeLessThan(900); // gave up, didn't wait for the next token
+    expect(rcv.got).toHaveLength(1);
+    expect(m.budget.view().attempts.stock).toBe(99); // only the attempt that went out is spent
+  });
+
+  it("sends nothing when the caller has hung up while waiting", async () => {
+    const rcv = await receiver();
+    const s = await services({}, { deliveries_per_s: 1 });
+    const { m, call } = await meter({ SERVICES_URL: s.url, RECEIVER_KEY: "k", ALLOWED_PRIVATE_TARGET: `127.0.0.1:${rcv.port}` });
+    const url = `http://127.0.0.1:${rcv.port}/hook`;
+    expect((await call("POST", "/v1/send", { ...(await event("evt_1")), url })).body).toMatchObject({ status: 200 });
+    // The deliverer's own timeout ends the call while the meter waits for the next token (1 s).
+    await expect(call("POST", "/v1/send", { ...(await event("evt_2")), url }, AbortSignal.timeout(150))).rejects.toThrow();
+    await new Promise((r) => setTimeout(r, 1300));
+    expect(rcv.got).toHaveLength(1);
+    expect(m.budget.view().attempts.stock).toBe(99);
+  });
+
   it("refuses a missing proof or seal", async () => {
     const { call } = await meter({});
     const e = await event();
@@ -190,6 +221,36 @@ describe("the other calls", () => {
     expect((await lc("http://10.60.11.200:8081/prod/a")).body).toMatchObject({ kind: "refused", reason: "private address" });
     expect((await lc("http://10.60.11.201:8080/prod/a")).body).toMatchObject({ kind: "refused" });
     expect(asked).toEqual(["http://10.60.11.200:8081/prod/a", "http://10.60.11.201:8080/prod/a"]);
+  });
+
+  it("refuses a timeout_ms outside 100 to 30000 instead of quietly using 5000; leaving it out means 5000", async () => {
+    const { call } = await meter({ ALLOWED_PRIVATE_TARGET: "10.60.11.200:8080" });
+    const lc = (timeout_ms: unknown) => call("POST", "/v1/linkcheck", { url: "https://example.com/", timeout_ms });
+    for (const bad of [99, 30_001, 45_000, 0, -5, 500.5, "500", null, true]) {
+      const r = await lc(bad);
+      expect(r.status, String(bad)).toBe(400);
+      expect(r.body.error).toMatch(/timeout_ms must be a whole number from 100 to 30000/);
+    }
+    // Refused for the allowed private target too: the check comes first.
+    const target = await call("POST", "/v1/linkcheck", { url: "http://10.60.11.200:8080/a", timeout_ms: 45_000 });
+    expect(target.status).toBe(400);
+    for (const fine of [100, 5000, 30_000]) expect((await lc(fine)).body, String(fine)).toMatchObject({ kind: "unavailable" });
+    expect((await call("POST", "/v1/linkcheck", { url: "https://example.com/" })).body).toMatchObject({ kind: "unavailable" });
+  });
+
+  it("asks the lecturer's linkcheck with the timeout it was given", async () => {
+    const port = await listen(createServer((req, res) => {
+      req.resume();
+      req.on("end", () => setTimeout(() => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ acceptable: true }));
+      }, 400));
+    }));
+    const { call } = await meter({ LINKCHECK_URL: `http://127.0.0.1:${port}/check`, RECEIVER_KEY: "k" });
+    const lc = (timeout_ms?: number) => call("POST", "/v1/linkcheck", { url: "https://example.com/", timeout_ms });
+    expect((await lc(150)).body).toMatchObject({ kind: "unavailable", error: "timeout after 150 ms" });
+    expect((await lc(2000)).body).toMatchObject({ kind: "acceptable" });
+    expect((await lc()).body).toMatchObject({ kind: "acceptable" }); // 5000 by default
   });
 
   it("answers linkcheck as unavailable without LINKCHECK_URL", async () => {
