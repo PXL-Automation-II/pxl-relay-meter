@@ -1,7 +1,7 @@
 // The meter's version: sent with every delivery (webhook-relay-meter) and every budget lease.
 // The lecturer's services refuse a lease from a meter older than min_version once that takes
 // effect (an announced date).
-export const METER_VERSION = "0.3.0";
+export const METER_VERSION = "0.3.1";
 export const USER_AGENT = `PXL-Relay/${METER_VERSION}`;
 
 /** -1, 0 or 1, comparing dotted numeric versions ("0.3.0" < "0.10.0"). */

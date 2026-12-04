@@ -170,6 +170,28 @@ describe("the other calls", () => {
     expect(h.body).toMatchObject({ outdated: false, gates: "off", work: { size: 2 } });
   });
 
+  it("passes the ALLOWED_PRIVATE_TARGET at linkcheck without asking the lecturer's linkcheck", async () => {
+    const asked: string[] = [];
+    const port = await listen(createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => (body += c));
+      req.on("end", () => {
+        asked.push(JSON.parse(body).url);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ acceptable: false, reason: "private address" }));
+      });
+    }));
+    const { call } = await meter({
+      ALLOWED_PRIVATE_TARGET: "10.60.11.200:8080", LINKCHECK_URL: `http://127.0.0.1:${port}/check`, RECEIVER_KEY: "k",
+    });
+    const lc = (url: string) => call("POST", "/v1/linkcheck", { url });
+    expect((await lc("http://10.60.11.200:8080/prod/a")).body).toEqual({ kind: "acceptable", duration_ms: 0 });
+    // Another port or host is the lecturer's linkcheck's to judge.
+    expect((await lc("http://10.60.11.200:8081/prod/a")).body).toMatchObject({ kind: "refused", reason: "private address" });
+    expect((await lc("http://10.60.11.201:8080/prod/a")).body).toMatchObject({ kind: "refused" });
+    expect(asked).toEqual(["http://10.60.11.200:8081/prod/a", "http://10.60.11.201:8080/prod/a"]);
+  });
+
   it("answers linkcheck as unavailable without LINKCHECK_URL", async () => {
     const { call } = await meter({});
     expect((await call("POST", "/v1/linkcheck", { url: "https://example.com/" })).body).toMatchObject({ kind: "unavailable" });

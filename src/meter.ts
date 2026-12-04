@@ -1,6 +1,6 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { Budget, type Kind } from "./budget.ts";
-import { reachFor, type Config } from "./config.ts";
+import { privateAllowedFor, reachFor, type Config } from "./config.ts";
 import { deliveryBody, deliveryHeaders, RESPONSE_START_BYTES } from "./delivery.ts";
 import { Gates } from "./gates.ts";
 import { checkHostAtRegistration, postChecked } from "./http.ts";
@@ -183,6 +183,9 @@ export async function createMeter(o: MeterOptions): Promise<Meter> {
     const url = httpUrl(b["url"]);
     const t = b["timeout_ms"];
     const timeoutMs = typeof t === "number" && t >= 100 && t <= 30_000 ? t : 5000;
+    // The one ALLOWED_PRIVATE_TARGET is acceptable without asking the lecturer's linkcheck: its
+    // rules refuse http://, IP addresses and private ranges, which is exactly what that target is.
+    if (privateAllowedFor(url, c.allowedPrivateTarget)) return ok({ kind: "acceptable", duration_ms: 0 });
     if (!c.linkcheckUrl || !c.receiverKey) {
       return ok({ kind: "unavailable", error: "LINKCHECK_URL or RECEIVER_KEY not set", duration_ms: 0 });
     }

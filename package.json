@@ -1,6 +1,6 @@
 {
   "name": "@pxl-relay/meter",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "private": true,
   "type": "module",
   "description": "PXL Relay meter: the lecturer-owned sidecar that holds the protected parts of the relay",
