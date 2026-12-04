@@ -1,0 +1,21 @@
+CALIBRATION db 17.9
+CALIBRATION done 2026-12-04T17:17:51Z
+CALIBRATION done 2026-12-04T17:17:58Z
+CALIBRATION node v22.23.5 openssl 3.5.8
+CALIBRATION pbkdf2 pool=2 seconds=30 per_second=11.60
+CALIBRATION pbkdf2 pool=2 seconds=30 per_second=53.33
+CALIBRATION pbkdf2 rounds=150000 single_thread_median_ms=122.4 p10=119.9 p90=126.5 cpus=2
+CALIBRATION pbkdf2 rounds=150000 single_thread_median_ms=33.5 p10=33.4 p90=33.7 cpus=2
+CALIBRATION rounds_per_unit_for_100ms=123000
+CALIBRATION rounds_per_unit_for_100ms=447000
+CALIBRATION rounds_per_unit_for_125ms=153000
+CALIBRATION rounds_per_unit_for_125ms=559000
+CALIBRATION rounds_per_unit_for_150ms=184000
+CALIBRATION rounds_per_unit_for_150ms=671000
+CALIBRATION seal cost=10 n=10 total_ms=739.542 per_seal_ms=74.0
+CALIBRATION seal cost=6 n=40 total_ms=188.482 per_seal_ms=4.7
+CALIBRATION seal cost=7 n=40 total_ms=374.899 per_seal_ms=9.4
+CALIBRATION seal cost=8 n=40 total_ms=740.903 per_seal_ms=18.5
+CALIBRATION seal cost=9 n=10 total_ms=370.351 per_seal_ms=37.0
+CALIBRATION start 2026-12-04T17:16:43Z t3.small
+CALIBRATION start 2026-12-04T17:16:44Z t4g.small

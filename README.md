@@ -43,5 +43,8 @@ npm run typecheck
 npm start
 ```
 
-The work numbers in `src/work.ts` (`ROUNDS_PER_UNIT`, `SEAL_COST`) are provisional until they
-are calibrated on t3.small, t4g.small and db.t4g.micro.
+The work numbers in `src/work.ts` were calibrated on 2026-12-04 (`calibrate/`): 150,000 PBKDF2
+rounds per unit on x86 (122 ms on a t3.small) and 548,000 on ARM (about the same time on a
+t4g.small, where 150,000 take only 33.5 ms), and bcrypt cost 7 for the seal (9.4 ms on a
+db.t4g.micro). The meter picks the rounds from the processor it runs on, so the image must be
+built for both linux/amd64 and linux/arm64.

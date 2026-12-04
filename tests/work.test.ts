@@ -1,6 +1,6 @@
 import { pbkdf2Sync } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { checkSeal, computeProof, computeSeal, rounds, units, WorkPool } from "../src/work.ts";
+import { checkSeal, computeProof, computeSeal, rounds, roundsFor, ROUNDS_BY_ARCH, SEAL_COST, units, WorkPool } from "../src/work.ts";
 
 describe("the work", () => {
   it("sizes each message from its id: 75% small, 20% medium, 5% large, 1 unit on average", () => {
@@ -40,5 +40,14 @@ describe("the work", () => {
     })));
     expect(most).toBe(2);
     expect(pool.stats).toEqual({ size: 2, active: 0, queued: 0 });
+  });
+});
+
+describe("the calibrated numbers", () => {
+  it("give ARM about 3.65 times the rounds of x86, so a unit costs about the same time on both", () => {
+    expect(roundsFor("x64")).toEqual({ intake: 150_000, attempt: 150_000 });
+    expect(roundsFor("arm64")).toEqual({ intake: 548_000, attempt: 548_000 });
+    expect(roundsFor("ia32")).toBe(ROUNDS_BY_ARCH.x64);
+    expect(SEAL_COST).toBe(7);
   });
 });

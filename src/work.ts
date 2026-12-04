@@ -5,10 +5,28 @@ import bcrypt from "bcryptjs";
 // PBKDF2-HMAC-SHA256 with a fixed number of rounds; its result is the proof. Anyone can
 // recalculate a proof, so it needs no secret, and it can't be made without doing the work.
 
-/** Rounds per unit of work. CALIBRATE: about 100 to 150 ms per unit on one vCPU of a t3.small. */
-export const ROUNDS_PER_UNIT = { intake: 150_000, attempt: 150_000 } as const;
-/** The bcrypt cost of the seal (pgcrypto gen_salt('bf', SEAL_COST)). CALIBRATE on db.t4g.micro. */
-export const SEAL_COST = 8;
+/**
+ * Rounds per unit of work, per processor architecture, so that a unit costs about the same time
+ * on both (calibrated 2026-12-04, Node 22, OpenSSL 3.5, one thread): 150,000 rounds take 122 ms
+ * on a t3.small (x86) but 33.5 ms on a t4g.small (Graviton2 has SHA-256 instructions), so ARM
+ * does 548,000 rounds per unit, about 122 ms as well. A proof checker accepts either count.
+ */
+export const ROUNDS_BY_ARCH = {
+  x64: { intake: 150_000, attempt: 150_000 },
+  arm64: { intake: 548_000, attempt: 548_000 },
+} as const;
+
+/** The rounds for this machine's architecture; anything but arm64 counts as x86. */
+export function roundsFor(arch: string = process.arch): { intake: number; attempt: number } {
+  return arch === "arm64" ? ROUNDS_BY_ARCH.arm64 : ROUNDS_BY_ARCH.x64;
+}
+
+export const ROUNDS_PER_UNIT = roundsFor();
+/**
+ * The bcrypt cost of the seal (pgcrypto gen_salt('bf', SEAL_COST)): 9.4 ms per event on a
+ * db.t4g.micro (cost 8 took 18.5 ms, cost 6 4.7 ms; calibrated 2026-12-04).
+ */
+export const SEAL_COST = 7;
 export const SALTS = { intake: "pxl-relay/intake/v1", attempt: "pxl-relay/attempt/v1" } as const;
 export const PROOF_BYTES = 16;
 export const POOL_SIZE = 2;

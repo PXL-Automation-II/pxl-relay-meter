@@ -203,7 +203,7 @@ export async function createMeter(o: MeterOptions): Promise<Meter> {
       instance_type: instance,
       gates: gates.view(),
       budget: budget.view(),
-      work: pool.stats,
+      work: { ...pool.stats, arch: process.arch, rounds_per_unit: rounds },
     });
   }
 
