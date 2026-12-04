@@ -1,0 +1,44 @@
+# PXL Relay meter
+
+The lecturer-owned sidecar of the PXL Relay assignment. It holds every protected part of the
+relay: the artificial work and its proofs, the daily budget (leased from the lecturer's
+services), the speed limits, the address check, signing, sending, linkcheck and the setup
+report. It runs on the same machine as each `api` and `deliverer` and listens on `127.0.0.1`
+only. The contract is `docs/meter-contract.md` in the relay repository.
+
+Students use this image as it is: a delivery or an intake proof that didn't come from the
+meter fails at the lecturer's receivers.
+
+## Run
+
+```sh
+docker run -d --name meter --network host --restart unless-stopped \
+  -e RECEIVER_KEY=... -e SERVICES_URL=... -e LINKCHECK_URL=... \
+  -e APP_ENV=prod -e ALLOWED_PRIVATE_TARGET=10.0.1.23:9000 \
+  ghcr.io/<owner>/pxl-relay-meter:<version>
+```
+
+`--network host` puts the meter on the machine's own `127.0.0.1:8787`, where `api` and
+`deliverer` reach it.
+
+| Setting | Meaning |
+| --- | --- |
+| `RECEIVER_KEY` | the student's key for the lecturer's services |
+| `SERVICES_URL` | the lecturer's services (budget lease, receivers) |
+| `LINKCHECK_URL` | the lecturer's linkcheck |
+| `APP_ENV` | `prod`; `dev` off EC2 switches the speed limits off |
+| `ALLOWED_PRIVATE_TARGET` | `host:port` of the student's test receiver: the one internal address deliveries may go to |
+| `DELIVERY_TIMEOUT_MS` | 100 to 60000, default 10000 |
+| `METER_PORT` | default 8787 |
+
+## Develop
+
+```sh
+npm ci
+npm test
+npm run typecheck
+npm start
+```
+
+The work numbers in `src/work.ts` (`ROUNDS_PER_UNIT`, `SEAL_COST`) are provisional until they
+are calibrated on t3.small, t4g.small and db.t4g.micro.

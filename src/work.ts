@@ -1,0 +1,80 @@
+import { createHash, pbkdf2 } from "node:crypto";
+import bcrypt from "bcryptjs";
+
+// The artificial work and its proofs (meter contract section 1). The work is
+// PBKDF2-HMAC-SHA256 with a fixed number of rounds; its result is the proof. Anyone can
+// recalculate a proof, so it needs no secret, and it can't be made without doing the work.
+
+/** Rounds per unit of work. CALIBRATE: about 100 to 150 ms per unit on one vCPU of a t3.small. */
+export const ROUNDS_PER_UNIT = { intake: 150_000, attempt: 150_000 } as const;
+/** The bcrypt cost of the seal (pgcrypto gen_salt('bf', SEAL_COST)). CALIBRATE on db.t4g.micro. */
+export const SEAL_COST = 8;
+export const SALTS = { intake: "pxl-relay/intake/v1", attempt: "pxl-relay/attempt/v1" } as const;
+export const PROOF_BYTES = 16;
+export const POOL_SIZE = 2;
+
+export type ProofKind = keyof typeof SALTS;
+
+/** The size of a message's work, from its id: the same on every attempt and every rerun. */
+export function units(eventId: string): number {
+  const u = createHash("sha256").update(eventId, "utf8").digest().readUInt32BE(0) / 2 ** 32;
+  return u < 0.75 ? 0.6 : u < 0.95 ? 1.5 : 5;
+}
+
+export function rounds(perUnit: number, eventId: string): number {
+  return Math.max(1, Math.round(perUnit * units(eventId)));
+}
+
+/** intake: `<event id>:<nonce>`; attempt: `<event id>:<webhook-attempt>`. */
+export function proofPassword(eventId: string, extra: string | number): string {
+  return `${eventId}:${extra}`;
+}
+
+/** The proof itself: 16 bytes of PBKDF2, hex. */
+export function computeProof(kind: ProofKind, eventId: string, extra: string | number, perUnit: number): Promise<string> {
+  return new Promise((resolve, reject) =>
+    pbkdf2(proofPassword(eventId, extra), SALTS[kind], rounds(perUnit, eventId), PROOF_BYTES, "sha256", (err, key) =>
+      err ? reject(err) : resolve(key.toString("hex"))));
+}
+
+export const PROOF_PATTERN = /^[0-9a-f]{32}$/;
+
+export function computeSeal(eventId: string, cost: number): Promise<string> {
+  return bcrypt.hash(eventId, cost);
+}
+
+export function checkSeal(eventId: string, seal: string): Promise<boolean> {
+  return bcrypt.compare(eventId, seal);
+}
+
+/**
+ * A fixed pool: at most `size` pieces of work at the same time, the rest wait in order.
+ * 2 matches the 2 vCPUs of every allowed instance size, so a process can't buy more work
+ * per second than its machine has.
+ */
+export class WorkPool {
+  readonly size: number;
+  private active = 0;
+  private readonly waiting: Array<() => void> = [];
+
+  constructor(size: number = POOL_SIZE) {
+    if (!(size >= 1)) throw new Error("WorkPool needs a size of at least 1");
+    this.size = size;
+  }
+
+  get stats(): { size: number; active: number; queued: number } {
+    return { size: this.size, active: this.active, queued: this.waiting.length };
+  }
+
+  async run<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.active >= this.size) await new Promise<void>((r) => this.waiting.push(r));
+    else this.active++;
+    try {
+      return await fn();
+    } finally {
+      const next = this.waiting.shift();
+      if (next) next();
+      else this.active--;
+    }
+  }
+}

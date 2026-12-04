@@ -1,0 +1,237 @@
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { Budget, type Kind } from "./budget.ts";
+import { privateAllowedFor, type Config } from "./config.ts";
+import { deliveryBody, deliveryHeaders, RESPONSE_START_BYTES } from "./delivery.ts";
+import { Gates } from "./gates.ts";
+import { checkHostAtRegistration, postChecked } from "./http.ts";
+import { linkcheck } from "./linkcheck.ts";
+import { buildSetupReport, instanceType, ServiceReports } from "./setup.ts";
+import { compareVersions, METER_VERSION } from "./version.ts";
+import { computeProof, computeSeal, PROOF_PATTERN, ROUNDS_PER_UNIT, SEAL_COST, WorkPool } from "./work.ts";
+
+// The meter's HTTP API for the student's code (contract section 2), on 127.0.0.1 only.
+
+export const MAX_BODY_BYTES = 1024 * 1024;
+const ID_PATTERN = /^[\x21-\x7e]{1,200}$/;
+
+export interface MeterOptions {
+  config: Config;
+  /** For tests: the rounds per unit and the seal cost (the image always uses the fixed numbers). */
+  roundsPerUnit?: { intake: number; attempt: number };
+  sealCost?: number;
+  instanceType?: string;
+  fetchImpl?: typeof fetch;
+  now?: () => number;
+}
+
+export interface Meter {
+  server: Server;
+  budget: Budget;
+  gates: Gates;
+  pool: WorkPool;
+}
+
+type Answer = { status: number; body: unknown; headers?: Record<string, string> };
+
+class BadRequest extends Error {}
+
+const ok = (body: unknown): Answer => ({ status: 200, body });
+const tooMany = (reason: string, retryAfterS: number): Answer =>
+  ({ status: 429, body: { reason, retry_after_s: retryAfterS }, headers: { "retry-after": String(retryAfterS) } });
+
+function str(b: Record<string, unknown>, key: string, pattern?: RegExp): string {
+  const v = b[key];
+  if (typeof v !== "string" || (pattern && !pattern.test(v))) throw new BadRequest(`${key} is missing or not valid`);
+  return v;
+}
+
+function httpUrl(raw: unknown): URL {
+  if (typeof raw !== "string") throw new BadRequest("url is missing");
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    throw new BadRequest("url is not a URL");
+  }
+  if (u.protocol !== "http:" && u.protocol !== "https:") throw new BadRequest("url must be http or https");
+  return u;
+}
+
+async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const c of req as AsyncIterable<Buffer>) {
+    size += c.length;
+    if (size > MAX_BODY_BYTES) throw new BadRequest(`body larger than ${MAX_BODY_BYTES} bytes`);
+    chunks.push(c);
+  }
+  if (size === 0) return {};
+  let v: unknown;
+  try {
+    v = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  } catch {
+    throw new BadRequest("body is not JSON");
+  }
+  if (typeof v !== "object" || v === null || Array.isArray(v)) throw new BadRequest("body must be a JSON object");
+  return v as Record<string, unknown>;
+}
+
+export async function createMeter(o: MeterOptions): Promise<Meter> {
+  const c = o.config;
+  const now = o.now ?? Date.now;
+  const rounds = o.roundsPerUnit ?? ROUNDS_PER_UNIT;
+  const sealCost = o.sealCost ?? SEAL_COST;
+  const instance = o.instanceType ?? (await instanceType());
+  // Only a local development run (APP_ENV=dev and not on EC2) goes without the speed limits.
+  const gates = new Gates(!(c.appEnv === "dev" && instance === "unknown"));
+  const pool = new WorkPool();
+  const reports = new ServiceReports();
+  const budget = new Budget({
+    servicesUrl: c.servicesUrl, receiverKey: c.receiverKey, fetchImpl: o.fetchImpl, now,
+    onAnswer: (a) => { if (a.gates) gates.set(a.gates); },
+  });
+  const servicesHost = c.servicesUrl ? new URL(c.servicesUrl).host : undefined;
+  const setup = () => buildSetupReport(c, instance, gates.view(), reports.view());
+
+  async function intake(b: Record<string, unknown>): Promise<Answer> {
+    const eventId = str(b, "event_id", ID_PATTERN);
+    const nonce = b["nonce"] === undefined ? "" : str(b, "nonce", /^[\x21-\x7e]{0,200}$/);
+    const wait = gates.events?.tryTake() ?? 0;
+    if (wait > 0) return tooMany("rate", Math.max(1, Math.ceil(wait / 1000)));
+    const t = await budget.take("events");
+    if (!t.ok) return tooMany("budget", t.retryAfterS);
+    const started = now();
+    const proof = await pool.run(() => computeProof("intake", eventId, nonce, rounds.intake));
+    return ok({ proof, waited_ms: now() - started });
+  }
+
+  async function send(b: Record<string, unknown>): Promise<Answer> {
+    const url = httpUrl(b["url"]);
+    const eventId = str(b, "event_id", ID_PATTERN);
+    const acceptedAt = new Date(str(b, "accepted_at"));
+    if (Number.isNaN(acceptedAt.getTime())) throw new BadRequest("accepted_at is not a date");
+    const requestNumber = b["request_number"];
+    if (!Number.isInteger(requestNumber) || (requestNumber as number) < 1) throw new BadRequest("request_number must be 1 or more");
+    if (b["is_replay"] !== undefined && typeof b["is_replay"] !== "boolean") throw new BadRequest("is_replay must be true or false");
+    const r = {
+      url: url.href,
+      secret: str(b, "secret"),
+      eventId,
+      eventType: str(b, "event_type"),
+      acceptedAt,
+      payload: b["payload"] ?? null,
+      requestNumber: requestNumber as number,
+      isReplay: b["is_replay"] === true,
+      intakeProof: str(b, "intake_proof", PROOF_PATTERN),
+      seal: str(b, "seal", /^\$2[aby]\$\d\d\$[./A-Za-z0-9]{53}$/),
+    };
+
+    // The budget first: a refusal means nothing was sent, and the message stays queued.
+    const taken: Kind[] = [];
+    const a = await budget.take("attempts");
+    if (!a.ok) return tooMany("budget", a.retryAfterS);
+    taken.push("attempts");
+    if (servicesHost !== undefined && url.host === servicesHost) {
+      const rc = await budget.take("receiver");
+      if (!rc.ok) {
+        for (const k of taken) budget.giveBack(k);
+        return tooMany("receiver_budget", rc.retryAfterS);
+      }
+    }
+
+    const started = now();
+    await gates.deliveries?.take();
+    const workStarted = now();
+    const attemptProof = await pool.run(() => computeProof("attempt", eventId, r.requestNumber, rounds.attempt));
+    const workMs = now() - workStarted;
+    const body = deliveryBody(r);
+    const sendStarted = now();
+    const res = await postChecked(r.url, {
+      headers: deliveryHeaders(r, body, attemptProof, setup(), Math.floor(now() / 1000)),
+      body,
+      timeoutMs: c.deliveryTimeoutMs,
+      allowPrivateTargets: privateAllowedFor(url, c.allowedPrivateTarget),
+      maxBodyBytes: RESPONSE_START_BYTES,
+    });
+    return ok({
+      status: res.status,
+      error: res.error,
+      blocked_address: res.blockedAddress,
+      retry_after: res.headers?.get("retry-after") ?? undefined,
+      body_start: res.bodyStart,
+      // waited_ms: everything before the request went out (the gate and the work); not the endpoint's time.
+      waited_ms: sendStarted - started,
+      work_ms: workMs,
+      duration_ms: now() - sendStarted,
+    });
+  }
+
+  async function seal(b: Record<string, unknown>): Promise<Answer> {
+    const eventId = str(b, "event_id", ID_PATTERN);
+    return ok({ seal: await pool.run(() => computeSeal(eventId, sealCost)) });
+  }
+
+  async function checkUrl(b: Record<string, unknown>): Promise<Answer> {
+    const url = httpUrl(b["url"]);
+    const address = await checkHostAtRegistration(url, privateAllowedFor(url, c.allowedPrivateTarget));
+    return ok(address === undefined ? { allowed: true } : { allowed: false, address });
+  }
+
+  async function check(b: Record<string, unknown>): Promise<Answer> {
+    const url = httpUrl(b["url"]);
+    const t = b["timeout_ms"];
+    const timeoutMs = typeof t === "number" && t >= 100 && t <= 30_000 ? t : 5000;
+    if (!c.linkcheckUrl || !c.receiverKey) {
+      return ok({ kind: "unavailable", error: "LINKCHECK_URL or RECEIVER_KEY not set", duration_ms: 0 });
+    }
+    const r = await linkcheck({ url: c.linkcheckUrl, timeoutMs, receiverKey: c.receiverKey, setup: setup() }, url.href);
+    const { durationMs, ...rest } = r;
+    return ok({ ...rest, duration_ms: durationMs });
+  }
+
+  function health(): Answer {
+    const outdated = budget.minVersion !== undefined && compareVersions(METER_VERSION, budget.minVersion) < 0;
+    return ok({
+      version: METER_VERSION,
+      min_version: budget.minVersion ?? null,
+      outdated,
+      instance_type: instance,
+      gates: gates.view(),
+      budget: budget.view(),
+      work: pool.stats,
+    });
+  }
+
+  async function route(req: IncomingMessage): Promise<Answer> {
+    const path = (req.url ?? "/").split("?")[0];
+    const key = `${req.method} ${path}`;
+    switch (key) {
+      case "GET /healthz": return health();
+      case "GET /v1/setup": return ok(setup().report);
+      case "PUT /v1/setup": {
+        const b = await readJson(req);
+        const err = reports.put(b["service"], b["settings"]);
+        if (err) throw new BadRequest(err);
+        return ok(setup().report);
+      }
+      case "POST /v1/intake": return intake(await readJson(req));
+      case "POST /v1/send": return send(await readJson(req));
+      case "POST /v1/seal": return seal(await readJson(req));
+      case "POST /v1/check-url": return checkUrl(await readJson(req));
+      case "POST /v1/linkcheck": return check(await readJson(req));
+      default: return { status: 404, body: { error: `no route ${key}` } };
+    }
+  }
+
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    route(req)
+      .catch((err: unknown): Answer => err instanceof BadRequest
+        ? { status: 400, body: { error: err.message } }
+        : { status: 500, body: { error: (err as Error).message } })
+      .then((a) => {
+        res.writeHead(a.status, { "content-type": "application/json", ...a.headers });
+        res.end(JSON.stringify(a.body));
+      });
+  });
+  return { server, budget, gates, pool };
+}

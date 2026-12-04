@@ -1,0 +1,52 @@
+import type { SetupReport } from "./setup.ts";
+import { sign } from "./signing.ts";
+import { USER_AGENT } from "./version.ts";
+
+// A delivery on the wire (WEBHOOK-RELAY.md 12.4, meter contract section 3).
+
+export const RESPONSE_START_BYTES = 1024;
+
+export const PROOF_HEADERS = {
+  intake: "webhook-relay-intake-proof",
+  attempt: "webhook-relay-attempt-proof",
+  seal: "webhook-relay-seal",
+} as const;
+
+export interface DeliveryRequest {
+  url: string;
+  secret: string;
+  eventId: string;
+  eventType: string;
+  acceptedAt: Date;
+  payload: unknown;
+  /** The webhook-attempt header: every request counts, 429s included. */
+  requestNumber: number;
+  isReplay: boolean;
+  intakeProof: string;
+  seal: string;
+}
+
+/** The body is built from the stored event, so it is the same on every attempt. */
+export function deliveryBody(r: Pick<DeliveryRequest, "eventId" | "eventType" | "acceptedAt" | "payload">): string {
+  return JSON.stringify({ id: r.eventId, type: r.eventType, timestamp: r.acceptedAt.toISOString(), data: r.payload });
+}
+
+export function deliveryHeaders(
+  r: DeliveryRequest, body: string, attemptProof: string, setup: SetupReport, nowSeconds: number,
+): Record<string, string> {
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+    "user-agent": USER_AGENT,
+    // The event id: the same on every retry and replay, so receivers can deduplicate.
+    "webhook-id": r.eventId,
+    "webhook-timestamp": String(nowSeconds),
+    "webhook-signature": sign(r.secret, r.eventId, nowSeconds, body),
+    "webhook-attempt": String(r.requestNumber),
+    [PROOF_HEADERS.intake]: r.intakeProof,
+    [PROOF_HEADERS.attempt]: attemptProof,
+    [PROOF_HEADERS.seal]: r.seal,
+    ...setup.headers,
+  };
+  if (r.isReplay) headers["webhook-replay"] = "true";
+  return headers;
+}
