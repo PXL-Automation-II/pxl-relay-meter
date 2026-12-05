@@ -1,11 +1,12 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { Budget, type Kind } from "./budget.ts";
-import { privateAllowedFor, reachFor, type Config } from "./config.ts";
+import { onLecturerServices, privateAllowedFor, reachFor, type Config } from "./config.ts";
 import { deliveryBody, deliveryHeaders, RESPONSE_START_BYTES } from "./delivery.ts";
 import { Gates } from "./gates.ts";
 import { checkHostAtRegistration, postChecked } from "./http.ts";
 import { linkcheck } from "./linkcheck.ts";
-import { buildSetupReport, instanceType, ServiceReports } from "./setup.ts";
+import { contentSha256 } from "./services.ts";
+import { buildSetupReport, detectHost, ServiceReports } from "./setup.ts";
 import { compareVersions, METER_VERSION } from "./version.ts";
 import { computeProof, computeSeal, PROOF_PATTERN, ROUNDS_PER_UNIT, SEAL_COST, SEAL_PATTERN, WaitGivenUp, WorkPool } from "./work.ts";
 
@@ -26,6 +27,8 @@ export const BUSY_RETRY_AFTER_S = 5;
 /** POST /v1/linkcheck: timeout_ms when the call leaves it out, and its range. */
 export const LINKCHECK_TIMEOUT = { default: 5000, min: 100, max: 30_000 } as const;
 const ID_PATTERN = /^[\x21-\x7e]{1,200}$/;
+/** The webhook-relay-nonce the event arrived with: 0 to 200 printable ASCII characters. */
+const NONCE_PATTERN = /^[\x21-\x7e]{0,200}$/;
 
 export interface MeterOptions {
   config: Config;
@@ -35,6 +38,8 @@ export interface MeterOptions {
   /** For tests: PRE_SEND_LIMIT_MS. */
   preSendLimitMs?: number;
   instanceType?: string;
+  /** For tests, with instanceType: whether the machine is on AWS (the image detects it: setup.ts detectHost). */
+  onAws?: boolean;
   fetchImpl?: typeof fetch;
   now?: () => number;
 }
@@ -97,29 +102,42 @@ export async function createMeter(o: MeterOptions): Promise<Meter> {
   const rounds = o.roundsPerUnit ?? ROUNDS_PER_UNIT;
   const sealCost = o.sealCost ?? SEAL_COST;
   const preSendLimitMs = o.preSendLimitMs ?? PRE_SEND_LIMIT_MS;
-  const instance = o.instanceType ?? (await instanceType());
-  // A local development run (APP_ENV=dev and not on EC2) goes without the speed limits and may
-  // also reach loopback addresses (local test receivers).
-  const localDev = c.appEnv === "dev" && instance === "unknown";
+  // Tests name the instance type (and whether it is on AWS: else whether the type is known).
+  const { instanceType: instance, onAws } = o.instanceType !== undefined
+    ? { instanceType: o.instanceType, onAws: o.onAws ?? o.instanceType !== "unknown" }
+    : await detectHost();
+  // A local development run (APP_ENV=dev, off AWS) goes without the speed limits, may reach
+  // loopback addresses (local test receivers), may name other services (SERVICES_URL,
+  // LINKCHECK_URL) and has an allowance of its own. On AWS, APP_ENV=dev changes none of that
+  // (decision 72): a machine with its metadata service switched off is still on AWS.
+  const localDev = c.appEnv === "dev" && !onAws;
+  if (!localDev) {
+    if (c.lecturerServices === undefined) throw new Error("on AWS the meter needs the lecturer's services built in: use the published image");
+    if (c.receiverKey === undefined) throw new Error("on AWS the meter needs RECEIVER_KEY");
+    onLecturerServices("SERVICES_URL", c.servicesUrl, c.lecturerServices);
+    onLecturerServices("LINKCHECK_URL", c.linkcheckUrl, c.lecturerServices);
+  }
+  const servicesUrl = localDev ? (c.servicesUrl ?? c.lecturerServices) : c.lecturerServices;
+  const linkcheckUrl = c.linkcheckUrl ?? (localDev || servicesUrl === undefined ? undefined : `${servicesUrl}/linkcheck`);
   const gates = new Gates(!localDev);
   const pool = new WorkPool();
   const reports = new ServiceReports();
   const budget = new Budget({
-    servicesUrl: c.servicesUrl, receiverKey: c.receiverKey, fetchImpl: o.fetchImpl, now,
+    servicesUrl, receiverKey: c.receiverKey, localAllowance: localDev, fetchImpl: o.fetchImpl, now,
     onAnswer: (a) => { if (a.gates) gates.set(a.gates); },
   });
-  const servicesHost = c.servicesUrl ? new URL(c.servicesUrl).host : undefined;
-  const setup = () => buildSetupReport(c, instance, gates.view(), reports.view());
+  const servicesHost = servicesUrl ? new URL(servicesUrl).host : undefined;
+  const setup = () => buildSetupReport(c, instance, onAws, gates.view(), reports.view());
 
   async function intake(b: Record<string, unknown>): Promise<Answer> {
     const eventId = str(b, "event_id", ID_PATTERN);
-    const nonce = b["nonce"] === undefined ? "" : str(b, "nonce", /^[\x21-\x7e]{0,200}$/);
+    const nonce = b["nonce"] === undefined ? "" : str(b, "nonce", NONCE_PATTERN);
     const wait = gates.events?.tryTake() ?? 0;
     if (wait > 0) return tooMany("rate", Math.max(1, Math.ceil(wait / 1000)));
     const t = await budget.take("events");
     if (!t.ok) return tooMany("budget", t.retryAfterS);
     const started = now();
-    const proof = await pool.run(() => computeProof("intake", eventId, nonce, rounds.intake));
+    const proof = await pool.run(() => computeProof("intake", { eventId, nonce }, rounds.intake));
     return ok({ proof, waited_ms: now() - started });
   }
 
@@ -142,6 +160,8 @@ export async function createMeter(o: MeterOptions): Promise<Meter> {
       payload: b["payload"] ?? null,
       requestNumber: requestNumber as number,
       isReplay: b["is_replay"] === true,
+      // The nonce the event arrived with: it sets the size of the work, as at intake.
+      nonce: b["nonce"] === undefined ? "" : str(b, "nonce", NONCE_PATTERN),
       intakeProof: str(b, "intake_proof", PROOF_PATTERN),
       seal: str(b, "seal", SEAL_PATTERN),
     };
@@ -171,7 +191,7 @@ export async function createMeter(o: MeterOptions): Promise<Meter> {
     let attemptProof: string;
     try {
       attemptProof = await pool.run(
-        () => computeProof("attempt", eventId, r.requestNumber, rounds.attempt),
+        () => computeProof("attempt", { eventId, nonce: r.nonce }, rounds.attempt, r.requestNumber),
         { maxWaitMs: left(), signal: gone },
       );
     } catch (err) {
@@ -183,7 +203,11 @@ export async function createMeter(o: MeterOptions): Promise<Meter> {
     const body = deliveryBody(r);
     const sendStarted = now();
     const res = await postChecked(r.url, {
-      headers: deliveryHeaders(r, body, attemptProof, setup(), Math.floor(now() / 1000)),
+      headers: {
+        ...deliveryHeaders(r, body, attemptProof, setup(), Math.floor(now() / 1000)),
+        // The lecturer's receivers sit behind CloudFront's origin access control (decision 74).
+        ...(url.host === servicesHost ? { "x-amz-content-sha256": contentSha256(body) } : {}),
+      },
       body,
       timeoutMs: c.deliveryTimeoutMs,
       reach: reachFor(url, c.allowedPrivateTarget, localDev),
@@ -225,10 +249,10 @@ export async function createMeter(o: MeterOptions): Promise<Meter> {
     // The one ALLOWED_PRIVATE_TARGET is acceptable without asking the lecturer's linkcheck: its
     // rules refuse http://, IP addresses and private ranges, which is exactly what that target is.
     if (privateAllowedFor(url, c.allowedPrivateTarget)) return ok({ kind: "acceptable", duration_ms: 0 });
-    if (!c.linkcheckUrl || !c.receiverKey) {
+    if (!linkcheckUrl || !c.receiverKey) {
       return ok({ kind: "unavailable", error: "LINKCHECK_URL or RECEIVER_KEY not set", duration_ms: 0 });
     }
-    const r = await linkcheck({ url: c.linkcheckUrl, timeoutMs, receiverKey: c.receiverKey, setup: setup() }, url.href);
+    const r = await linkcheck({ url: linkcheckUrl, timeoutMs, receiverKey: c.receiverKey, setup: setup() }, url.href);
     const { durationMs, ...rest } = r;
     return ok({ ...rest, duration_ms: durationMs });
   }

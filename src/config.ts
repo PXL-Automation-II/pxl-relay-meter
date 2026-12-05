@@ -1,10 +1,15 @@
 import type { Reach } from "./addresses.ts";
+import { LECTURER_SERVICES_URL, originOf } from "./services.ts";
 
 // The meter's settings (contract section 6), read from the environment at startup.
 
 export interface Config {
   receiverKey?: string;
+  /** The lecturer's services built into the image (services.ts), or undefined in a dev-only build. */
+  lecturerServices?: string;
+  /** SERVICES_URL: only a local development run (APP_ENV=dev, off AWS) may use another than the built-in one. */
   servicesUrl?: string;
+  /** LINKCHECK_URL: outside a local development run only on the lecturer's services. */
   linkcheckUrl?: string;
   appEnv: string;
   /** host:port of the student's test receiver: the one internal address deliveries may go to. */
@@ -31,7 +36,27 @@ function wholeNumber(
   return n;
 }
 
-export function readConfig(env: Record<string, string | undefined> = process.env): Config {
+/**
+ * Outside APP_ENV=dev the meter refuses to start without the lecturer's services built in, without
+ * RECEIVER_KEY, or with SERVICES_URL or LINKCHECK_URL elsewhere (decision 72). Whether a dev
+ * run is really local (off AWS) is only known at startup (createMeter), which checks the rest.
+ */
+export function readConfig(
+  env: Record<string, string | undefined> = process.env, lecturer: string = LECTURER_SERVICES_URL,
+): Config {
+  const appEnv = env["APP_ENV"]?.trim() || "prod";
+  const receiverKey = env["RECEIVER_KEY"]?.trim() || undefined;
+  const lecturerServices = originOf(lecturer) === undefined ? undefined : lecturer.trim().replace(/\/+$/, "");
+  const servicesUrl = env["SERVICES_URL"]?.trim().replace(/\/+$/, "") || undefined;
+  const linkcheckUrl = env["LINKCHECK_URL"]?.trim() || undefined;
+  if (servicesUrl !== undefined && originOf(servicesUrl) === undefined) throw new Error(`SERVICES_URL must be an http(s) URL, got "${servicesUrl}"`);
+  if (linkcheckUrl !== undefined && originOf(linkcheckUrl) === undefined) throw new Error(`LINKCHECK_URL must be an http(s) URL, got "${linkcheckUrl}"`);
+  if (appEnv !== "dev") {
+    if (lecturerServices === undefined) throw new Error(`this meter build has no lecturer's services built in yet (src/services.ts): APP_ENV=${appEnv} needs the published image`);
+    if (receiverKey === undefined) throw new Error(`APP_ENV=${appEnv} needs RECEIVER_KEY`);
+    onLecturerServices("SERVICES_URL", servicesUrl, lecturerServices);
+    onLecturerServices("LINKCHECK_URL", linkcheckUrl, lecturerServices);
+  }
   const target = env["ALLOWED_PRIVATE_TARGET"]?.trim() || undefined;
   if (target !== undefined && parseTarget(target) === undefined) {
     throw new Error(`ALLOWED_PRIVATE_TARGET must be host:port, got "${target}"`);
@@ -40,15 +65,25 @@ export function readConfig(env: Record<string, string | undefined> = process.env
   const port = Number(env["METER_PORT"] ?? 8787);
   if (!Number.isInteger(port) || port < 0 || port > 65_535) throw new Error("METER_PORT must be a port number");
   return {
-    receiverKey: env["RECEIVER_KEY"] || undefined,
-    servicesUrl: env["SERVICES_URL"]?.replace(/\/+$/, "") || undefined,
-    linkcheckUrl: env["LINKCHECK_URL"] || undefined,
-    appEnv: env["APP_ENV"] || "prod",
+    receiverKey,
+    lecturerServices,
+    servicesUrl,
+    linkcheckUrl,
+    appEnv,
     allowedPrivateTarget: target,
     deliveryTimeoutMs: timeout,
     port,
     host: env["METER_HOST"] === "0.0.0.0" ? "0.0.0.0" : "127.0.0.1",
   };
+}
+
+/** Throws unless `url` is unset or on the same origin as the lecturer's services (`home`). */
+export function onLecturerServices(name: string, url: string | undefined, home: string | undefined): void {
+  if (url === undefined || (home !== undefined && originOf(url) === originOf(home))) return;
+  throw new Error(
+    `${name} is fixed to the lecturer's services (${home ?? "none built in"}): ` +
+    "only a local development run (APP_ENV=dev, off AWS) may point it elsewhere",
+  );
 }
 
 /** "host:port" or "[v6]:port" into its parts, lower case; undefined when it isn't that. */

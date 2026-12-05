@@ -5,6 +5,7 @@ import { USER_AGENT } from "./version.ts";
 // A delivery on the wire (WEBHOOK-RELAY.md 12.4, meter contract section 3).
 
 export const RESPONSE_START_BYTES = 1024;
+export const NONCE_HEADER = "webhook-relay-nonce";
 
 export const PROOF_HEADERS = {
   intake: "webhook-relay-intake-proof",
@@ -22,6 +23,8 @@ export interface DeliveryRequest {
   /** The webhook-attempt header: every request counts, 429s included. */
   requestNumber: number;
   isReplay: boolean;
+  /** The webhook-relay-nonce the event arrived with, "" for none. */
+  nonce: string;
   intakeProof: string;
   seal: string;
 }
@@ -48,5 +51,8 @@ export function deliveryHeaders(
     ...setup.headers,
   };
   if (r.isReplay) headers["webhook-replay"] = "true";
+  // The nonce sets the size of the work: a receiver that can't derive it (not the lecturer's
+  // producer's event) needs it to check the proofs.
+  if (r.nonce !== "") headers[NONCE_HEADER] = r.nonce;
   return headers;
 }

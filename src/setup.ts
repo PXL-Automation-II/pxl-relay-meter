@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import type { Config } from "./config.ts";
 import type { GateNumbers } from "./gates.ts";
 import { METER_VERSION } from "./version.ts";
@@ -10,6 +11,39 @@ export const SETUP_HEADER = "webhook-relay-setup";
 export const METER_HEADER = "webhook-relay-meter";
 export const MAX_SERVICES = 8;
 export const MAX_REPORT_BYTES = 2048;
+
+/**
+ * Signs of running on AWS that don't need the instance metadata service, which the student
+ * can switch off in their own launch template (security review C1): the board asset tag of a
+ * Nitro instance is its instance id, a Xen instance's hypervisor UUID starts with "ec2"
+ * (both from AWS's "Detect whether a host is an EC2 instance"), and ECS and Lambda set their
+ * own variables. Each sign can only add: hiding one doesn't make a machine "off AWS".
+ */
+export function awsSigns(
+  env: Record<string, string | undefined> = process.env,
+  read: (path: string) => string = (p) => readFileSync(p, "utf8"),
+): string[] {
+  const file = (p: string) => {
+    try {
+      return read(p).trim();
+    } catch {
+      return "";
+    }
+  };
+  const signs: string[] = [];
+  if (/^i-[0-9a-f]{8,}$/.test(file("/sys/devices/virtual/dmi/id/board_asset_tag"))) signs.push("board_asset_tag");
+  if (/^ec2/i.test(file("/sys/hypervisor/uuid"))) signs.push("hypervisor_uuid");
+  for (const v of ["ECS_CONTAINER_METADATA_URI_V4", "ECS_CONTAINER_METADATA_URI", "AWS_EXECUTION_ENV"]) {
+    if (env[v]) signs.push(v);
+  }
+  return signs;
+}
+
+/** Where the meter runs: the instance type (or "unknown") and whether it is on AWS at all. */
+export async function detectHost(): Promise<{ instanceType: string; onAws: boolean }> {
+  const type = await instanceType();
+  return { instanceType: type, onAws: type !== "unknown" || awsSigns().length > 0 };
+}
 
 /** The EC2 instance type through IMDSv2, or "unknown" off EC2 (1 second budget). */
 export async function instanceType(): Promise<string> {
@@ -53,10 +87,13 @@ export class ServiceReports {
 }
 
 /** Only behaviour settings, never secrets. */
-export function buildSetupReport(c: Config, instance: string, gates: GateNumbers | "off", services: Record<string, unknown>): SetupReport {
+export function buildSetupReport(
+  c: Config, instance: string, onAws: boolean, gates: GateNumbers | "off", services: Record<string, unknown>,
+): SetupReport {
   const report = {
     meter: METER_VERSION,
     instance_type: instance,
+    on_aws: onAws,
     app_env: c.appEnv,
     settings: { ALLOWED_PRIVATE_TARGET: c.allowedPrivateTarget ?? null, DELIVERY_TIMEOUT_MS: c.deliveryTimeoutMs },
     gates,

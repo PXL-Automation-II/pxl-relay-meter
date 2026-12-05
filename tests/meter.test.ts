@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { createServer, type IncomingHttpHeaders, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
@@ -19,20 +20,35 @@ async function listen(s: Server): Promise<number> {
   return (s.address() as AddressInfo).port;
 }
 
-/** The lecturer's services: grants what `grant` says per kind. */
+/** The lecturer's services: grants what `grant` says per kind; its receivers (/r/...) keep what they got. */
 async function services(grant: Record<string, number>, gates?: object) {
   const leases: string[] = [];
+  const leaseHeaders: IncomingHttpHeaders[] = [];
+  const arrivals: Array<{ path: string; headers: IncomingHttpHeaders; body: string }> = [];
   const port = await listen(createServer((req, res) => {
     let body = "";
     req.on("data", (c) => (body += c));
     req.on("end", () => {
+      if (req.url?.startsWith("/r/")) {
+        arrivals.push({ path: req.url, headers: req.headers, body });
+        res.writeHead(200);
+        res.end("ok");
+        return;
+      }
+      if (req.url === "/linkcheck") {
+        arrivals.push({ path: req.url, headers: req.headers, body });
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ acceptable: true }));
+        return;
+      }
       const { kind, n } = JSON.parse(body);
       leases.push(kind);
+      leaseHeaders.push(req.headers);
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ kind, granted: Math.min(n, grant[kind] ?? n), used: 0, limit: 40_000, window_hours: 24, gates }));
     });
   }));
-  return { url: `http://127.0.0.1:${port}`, leases };
+  return { url: `http://127.0.0.1:${port}`, leases, leaseHeaders, arrivals };
 }
 
 /** A test receiver that keeps what it got. */
@@ -52,9 +68,18 @@ async function receiver(status = 200) {
 
 type Call = (method: string, path: string, body?: unknown, signal?: AbortSignal) => Promise<{ status: number; body: any }>;
 
-async function meter(env: Record<string, string>, instanceType = "t3.small", preSendLimitMs?: number): Promise<{ m: Meter; call: Call }> {
+/**
+ * A meter on a machine of `instanceType` ("unknown": off AWS unless onAws). SERVICES_URL here
+ * stands for the lecturer's services built into the image; without it a stub that grants all.
+ */
+async function meter(
+  env: Record<string, string>, instanceType = "t3.small", preSendLimitMs?: number, onAws?: boolean,
+): Promise<{ m: Meter; call: Call }> {
+  const { SERVICES_URL, ...rest } = env;
+  const lecturer = SERVICES_URL ?? (await services({})).url;
   const m = await createMeter({
-    config: readConfig({ APP_ENV: "prod", ...env }), roundsPerUnit: ROUNDS, sealCost: 4, instanceType, preSendLimitMs,
+    config: readConfig({ APP_ENV: "prod", RECEIVER_KEY: "k", ...rest }, lecturer),
+    roundsPerUnit: ROUNDS, sealCost: 4, instanceType, preSendLimitMs, onAws,
   });
   const port = await listen(m.server);
   const call = async (method: string, path: string, body?: unknown, signal?: AbortSignal) => {
@@ -69,7 +94,7 @@ async function meter(env: Record<string, string>, instanceType = "t3.small", pre
 const event = async (id = "evt_1") => ({
   event_id: id, event_type: "order.created", accepted_at: "2027-01-11T08:00:00.000Z", payload: { order: 1 },
   request_number: 1, is_replay: false, secret: "whsec_dGVzdHNlY3JldHRlc3RzZWNyZXQ=",
-  intake_proof: await computeProof("intake", id, "n", ROUNDS.intake), seal: await computeSeal(id, SEAL_COST),
+  nonce: "n", intake_proof: await computeProof("intake", { eventId: id, nonce: "n" }, ROUNDS.intake), seal: await computeSeal(id, SEAL_COST),
 });
 
 describe("intake", () => {
@@ -78,7 +103,7 @@ describe("intake", () => {
     const { call } = await meter({ SERVICES_URL: s.url, RECEIVER_KEY: "k" });
     const r = await call("POST", "/v1/intake", { event_id: "evt_1", nonce: "abc" });
     expect(r.status).toBe(200);
-    expect(r.body.proof).toBe(await computeProof("intake", "evt_1", "abc", ROUNDS.intake));
+    expect(r.body.proof).toBe(await computeProof("intake", { eventId: "evt_1", nonce: "abc" }, ROUNDS.intake));
     expect(r.body.waited_ms).toBeGreaterThanOrEqual(0);
     expect(s.leases).toContain("events");
   });
@@ -118,7 +143,9 @@ describe("send", () => {
     expect(verify(e.secret, { id: "evt_1", timestamp: headers["webhook-timestamp"] as string, signature: headers["webhook-signature"] as string }, body)).toBe(true);
     expect(headers["webhook-attempt"]).toBe("3");
     expect(headers["webhook-relay-intake-proof"]).toBe(e.intake_proof);
-    expect(headers["webhook-relay-attempt-proof"]).toBe(await computeProof("attempt", "evt_1", 3, ROUNDS.attempt));
+    // The attempt's work has the event's size: from its nonce, as at intake (decision 72).
+    expect(headers["webhook-relay-attempt-proof"]).toBe(await computeProof("attempt", { eventId: "evt_1", nonce: "n" }, ROUNDS.attempt, 3));
+    expect(headers["webhook-relay-nonce"]).toBe("n");
     expect(await checkSeal("evt_1", headers["webhook-relay-seal"] as string)).toBe(true);
     expect(headers["webhook-relay-meter"]).toMatch(/^\d+\.\d+\.\d+/);
     expect(JSON.parse(headers["webhook-relay-setup"] as string)).toMatchObject({ instance_type: "t3.small", settings: { ALLOWED_PRIVATE_TARGET: `127.0.0.1:${rcv.port}` } });
@@ -167,6 +194,16 @@ describe("send", () => {
     await new Promise((r) => setTimeout(r, 1300));
     expect(rcv.got).toHaveLength(1);
     expect(m.budget.view().attempts.stock).toBe(99);
+  });
+
+  it("takes the nonce as optional: without one, the size comes from the id and no nonce header is sent", async () => {
+    const rcv = await receiver();
+    const { call } = await meter({ APP_ENV: "dev" }, "unknown");
+    const { nonce: _n, ...e } = await event();
+    expect((await call("POST", "/v1/send", { ...e, url: `http://127.0.0.1:${rcv.port}/hook` })).body).toMatchObject({ status: 200 });
+    expect(rcv.got[0]!.headers["webhook-relay-nonce"]).toBeUndefined();
+    expect(rcv.got[0]!.headers["webhook-relay-attempt-proof"]).toBe(await computeProof("attempt", { eventId: "evt_1", nonce: "" }, ROUNDS.attempt, 1));
+    expect((await call("POST", "/v1/send", { ...e, url: `http://127.0.0.1:${rcv.port}/hook`, nonce: "with space" })).status).toBe(400);
   });
 
   it("refuses a missing proof or seal", async () => {
@@ -230,8 +267,8 @@ describe("the other calls", () => {
       });
     }));
     const { call } = await meter({
-      ALLOWED_PRIVATE_TARGET: "10.60.11.200:8080", LINKCHECK_URL: `http://127.0.0.1:${port}/check`, RECEIVER_KEY: "k",
-    });
+      APP_ENV: "dev", ALLOWED_PRIVATE_TARGET: "10.60.11.200:8080", LINKCHECK_URL: `http://127.0.0.1:${port}/check`,
+    }, "unknown");
     const lc = (url: string) => call("POST", "/v1/linkcheck", { url });
     expect((await lc("http://10.60.11.200:8080/prod/a")).body).toEqual({ kind: "acceptable", duration_ms: 0 });
     // Another port or host is the lecturer's linkcheck's to judge.
@@ -241,7 +278,7 @@ describe("the other calls", () => {
   });
 
   it("refuses a timeout_ms outside 100 to 30000 instead of quietly using 5000; leaving it out means 5000", async () => {
-    const { call } = await meter({ ALLOWED_PRIVATE_TARGET: "10.60.11.200:8080" });
+    const { call } = await meter({ APP_ENV: "dev", ALLOWED_PRIVATE_TARGET: "10.60.11.200:8080" }, "unknown");
     const lc = (timeout_ms: unknown) => call("POST", "/v1/linkcheck", { url: "https://example.com/", timeout_ms });
     for (const bad of [99, 30_001, 45_000, 0, -5, 500.5, "500", null, true]) {
       const r = await lc(bad);
@@ -263,16 +300,74 @@ describe("the other calls", () => {
         res.end(JSON.stringify({ acceptable: true }));
       }, 400));
     }));
-    const { call } = await meter({ LINKCHECK_URL: `http://127.0.0.1:${port}/check`, RECEIVER_KEY: "k" });
+    const { call } = await meter({ APP_ENV: "dev", LINKCHECK_URL: `http://127.0.0.1:${port}/check` }, "unknown");
     const lc = (timeout_ms?: number) => call("POST", "/v1/linkcheck", { url: "https://example.com/", timeout_ms });
     expect((await lc(150)).body).toMatchObject({ kind: "unavailable", error: "timeout after 150 ms" });
     expect((await lc(2000)).body).toMatchObject({ kind: "acceptable" });
     expect((await lc()).body).toMatchObject({ kind: "acceptable" }); // 5000 by default
   });
 
-  it("answers linkcheck as unavailable without LINKCHECK_URL", async () => {
-    const { call } = await meter({});
+  it("answers linkcheck as unavailable without LINKCHECK_URL in a local development run", async () => {
+    const { call } = await meter({ APP_ENV: "dev" }, "unknown");
     expect((await call("POST", "/v1/linkcheck", { url: "https://example.com/" })).body).toMatchObject({ kind: "unavailable" });
+  });
+});
+
+describe("the lecturer's services (decisions 72 to 74)", () => {
+  const sha = (s: string) => createHash("sha256").update(s).digest("hex");
+
+  it("sends deliveries to the lecturer's receivers with the body's hash, and others without", async () => {
+    const s = await services({});
+    const rcv = await receiver();
+    const target = `127.0.0.1:${new URL(s.url).port}`;
+    const { m, call } = await meter({ SERVICES_URL: s.url, ALLOWED_PRIVATE_TARGET: target });
+    const r = await call("POST", "/v1/send", { ...(await event()), url: `${s.url}/r/rid_abc/orders` });
+    expect(r.body).toMatchObject({ status: 200 });
+    const got = s.arrivals.find((a) => a.path === "/r/rid_abc/orders")!;
+    expect(got.headers["x-amz-content-sha256"]).toBe(sha(got.body));
+    expect(got.headers["receiver-key"]).toBeUndefined(); // the receiver id is in the URL, the key never
+    expect(m.budget.view().receiver.stock).toBe(99); // the receiver allowance was taken
+
+    const { call: dev } = await meter({ APP_ENV: "dev" }, "unknown");
+    await dev("POST", "/v1/send", { ...(await event()), url: `http://127.0.0.1:${rcv.port}/hook` });
+    expect(rcv.got[0]!.headers["x-amz-content-sha256"]).toBeUndefined();
+  });
+
+  it("asks linkcheck at the lecturer's services by default, with the key in its own header", async () => {
+    const s = await services({});
+    const { call } = await meter({ SERVICES_URL: s.url, RECEIVER_KEY: "rk_9" });
+    const r = await call("POST", "/v1/linkcheck", { url: "https://example.com/hook" });
+    expect(r.body).toMatchObject({ kind: "acceptable" });
+    const got = s.arrivals.find((a) => a.path === "/linkcheck")!;
+    expect(got.headers["receiver-key"]).toBe("rk_9");
+    expect(got.headers["authorization"]).toBeUndefined();
+    expect(got.headers["x-amz-content-sha256"]).toBe(sha(got.body));
+    expect(s.leaseHeaders[0]?.["receiver-key"]).toBeUndefined(); // no lease was needed for it
+  });
+
+  it("on AWS with the metadata service off, APP_ENV=dev changes nothing", async () => {
+    const down = "http://127.0.0.1:1"; // the lecturer's services, unreachable for this test
+    const { call } = await meter({ SERVICES_URL: down, APP_ENV: "dev" }, "unknown", undefined, true);
+    const h = await call("GET", "/healthz");
+    expect(h.body.gates).not.toBe("off"); // the speed limits hold
+    expect((await call("GET", "/v1/setup")).body).toMatchObject({ app_env: "dev", instance_type: "unknown", on_aws: true });
+    // No allowance of its own: nothing is granted while the services can't be reached.
+    expect(await call("POST", "/v1/intake", { event_id: "evt_1" })).toMatchObject({ status: 429, body: { reason: "budget" } });
+    // Nor a loopback receiver.
+    const rcv = await receiver();
+    await call("POST", "/v1/check-url", { url: `http://127.0.0.1:${rcv.port}/` }).then((r) => expect(r.body.allowed).toBe(false));
+  });
+
+  it("on AWS, refuses to start with SERVICES_URL or LINKCHECK_URL elsewhere, even with APP_ENV=dev", async () => {
+    const s = await services({});
+    const start = (env: Record<string, string>) => createMeter({
+      config: readConfig({ APP_ENV: "dev", RECEIVER_KEY: "k", ...env }, s.url), instanceType: "unknown", onAws: true,
+    });
+    await expect(start({ SERVICES_URL: "http://127.0.0.1:9999" })).rejects.toThrow(/SERVICES_URL is fixed/);
+    await expect(start({ LINKCHECK_URL: "http://127.0.0.1:9999/ok" })).rejects.toThrow(/LINKCHECK_URL is fixed/);
+    await expect(createMeter({ config: readConfig({ APP_ENV: "dev" }, s.url), instanceType: "t3.small" })).rejects.toThrow(/RECEIVER_KEY/);
+    await expect(createMeter({ config: readConfig({ APP_ENV: "dev", RECEIVER_KEY: "k" }, "PENDING"), instanceType: "t3.small" }))
+      .rejects.toThrow(/lecturer's services built in/);
   });
 });
 

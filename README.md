@@ -13,22 +13,30 @@ meter fails at the lecturer's receivers.
 
 ```sh
 docker run -d --name meter --network host --restart unless-stopped \
-  -e RECEIVER_KEY=... -e SERVICES_URL=... -e LINKCHECK_URL=... \
-  -e APP_ENV=prod -e ALLOWED_PRIVATE_TARGET=10.0.1.23:9000 \
+  -e RECEIVER_KEY=... -e APP_ENV=prod -e ALLOWED_PRIVATE_TARGET=10.0.1.23:9000 \
   ghcr.io/<owner>/pxl-relay-meter:<version>
 ```
 
 `--network host` puts the meter on the machine's own `127.0.0.1:8787`, where `api` and
 `deliverer` reach it. On a laptop (Docker Desktop) publish it on loopback instead:
-`-e METER_HOST=0.0.0.0 -p 127.0.0.1:8787:8787 -e APP_ENV=dev`. A local development run
-(`APP_ENV=dev`, off EC2) has no speed limits and may also reach loopback test receivers.
+`-e METER_HOST=0.0.0.0 -p 127.0.0.1:8787:8787 -e APP_ENV=dev`.
+
+The lecturer's services (budget lease, linkcheck, receivers) are built into the image
+(`src/services.ts`). Outside a local development run the meter refuses to start without
+`RECEIVER_KEY`, or with `SERVICES_URL` or `LINKCHECK_URL` on another address, and while the
+services can't be reached it grants nothing.
+
+A local development run is `APP_ENV=dev` off AWS. Only there does the meter go without the
+speed limits, reach loopback test receivers, take other services for tests (`SERVICES_URL`,
+`LINKCHECK_URL`) and keep a small allowance of its own. On AWS, `APP_ENV=dev` changes none of
+that, also with the instance metadata service switched off: the meter then also looks at the
+board asset tag, the hypervisor UUID and the ECS and Lambda variables.
 
 | Setting | Meaning |
 | --- | --- |
-| `RECEIVER_KEY` | the student's key for the lecturer's services |
-| `SERVICES_URL` | the lecturer's services (budget lease, receivers) |
-| `LINKCHECK_URL` | the lecturer's linkcheck |
-| `APP_ENV` | `prod`; `dev` off EC2 switches the speed limits off |
+| `RECEIVER_KEY` | the student's key for the lecturer's services; required outside a local development run. Sent in `receiver-key`, never in `Authorization` or a URL |
+| `APP_ENV` | `prod` (also anything but `dev`); `dev` off AWS is a local development run |
+| `SERVICES_URL`, `LINKCHECK_URL` | only in a local development run, for tests: other services than the built-in ones |
 | `ALLOWED_PRIVATE_TARGET` | `host:port` of the student's test receiver: the one internal address deliveries may go to |
 | `DELIVERY_TIMEOUT_MS` | per attempt, a whole number from 100 to 10000, default 10000: the same value as the `deliverer`'s. Anything else stops the meter at startup |
 | `METER_PORT` | default 8787 |
@@ -42,6 +50,10 @@ docker run -d --name meter --network host --restart unless-stopped \
   most about 15 s plus `DELIVERY_TIMEOUT_MS`, inside the deliverer's SQS visibility timeout
   (`DELIVERY_TIMEOUT_MS` + 30 s), so a message can't come back while its attempt is still on
   its way. A caller that hangs up before the request goes out also gets nothing sent.
+- `POST /v1/send` takes the event's `nonce` (optional, as at `/v1/intake`): since 0.4.0 the
+  size of the work comes from the nonce, or from the event id without one, and is the same for
+  the intake and every attempt. A non-empty nonce goes out with the delivery as
+  `webhook-relay-nonce`.
 - `POST /v1/send` takes a seal only as bcrypt at cost 7 (`$2a$07$` from pgcrypto's
   `gen_salt('bf', 7)`, or `$2b$07$`), as the lecturer's services check it; any other cost is
   refused with `400` (since 0.3.3).

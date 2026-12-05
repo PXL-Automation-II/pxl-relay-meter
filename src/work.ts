@@ -35,31 +35,48 @@ export const SEAL_COST = 7;
  * cheaper (cost 4 is 8 times less), so it is refused.
  */
 export const SEAL_PATTERN = new RegExp(`^\\$2[ab]\\$${String(SEAL_COST).padStart(2, "0")}\\$[./A-Za-z0-9]{53}$`);
-export const SALTS = { intake: "pxl-relay/intake/v1", attempt: "pxl-relay/attempt/v1" } as const;
+/** v2 since meter 0.4.0: the size of the work comes from the nonce (decision 72). */
+export const SALTS = { intake: "pxl-relay/intake/v2", attempt: "pxl-relay/attempt/v2" } as const;
 export const PROOF_BYTES = 16;
 export const POOL_SIZE = 2;
 
 export type ProofKind = keyof typeof SALTS;
 
-/** The size of a message's work, from its id: the same on every attempt and every rerun. */
-export function units(eventId: string): number {
-  const u = createHash("sha256").update(eventId, "utf8").digest().readUInt32BE(0) / 2 ** 32;
+/** An event as its work sees it: its id and the nonce it arrived with ("" for none). */
+export interface WorkInput {
+  eventId: string;
+  nonce: string;
+}
+
+/**
+ * The size of an event's work, the same for its intake and every attempt (decision 72, agreed
+ * with the lecturer's services): from the nonce when there is one, which comes from the
+ * lecturer's producer, so the relay can't grind it as it could grind its own event ids (it sees
+ * the nonce before it makes the id). The same order stage keeps its nonce, so its size. Without a
+ * nonce (the student's own events) from the id.
+ */
+export function units(e: WorkInput): number {
+  const input = e.nonce === "" ? `id:${e.eventId}` : `nonce:${e.nonce}`;
+  const u = createHash("sha256").update(input, "utf8").digest().readUInt32BE(0) / 2 ** 32;
   return u < 0.75 ? 0.6 : u < 0.95 ? 1.5 : 5;
 }
 
-export function rounds(perUnit: number, eventId: string): number {
-  return Math.max(1, Math.round(perUnit * units(eventId)));
+export function rounds(perUnit: number, e: WorkInput): number {
+  return Math.max(1, Math.round(perUnit * units(e)));
 }
 
 /** intake: `<event id>:<nonce>`; attempt: `<event id>:<webhook-attempt>`. */
-export function proofPassword(eventId: string, extra: string | number): string {
-  return `${eventId}:${extra}`;
+export function proofPassword(kind: ProofKind, e: WorkInput, attempt?: number): string {
+  return kind === "intake" ? `${e.eventId}:${e.nonce}` : `${e.eventId}:${attempt}`;
 }
 
-/** The proof itself: 16 bytes of PBKDF2, hex. */
-export function computeProof(kind: ProofKind, eventId: string, extra: string | number, perUnit: number): Promise<string> {
+/** The proof itself: 16 bytes of PBKDF2, hex. `attempt` (the webhook-attempt number) only for an attempt proof. */
+export function computeProof(kind: ProofKind, e: WorkInput, perUnit: number, attempt?: number): Promise<string> {
+  if (kind === "attempt" && !(Number.isInteger(attempt) && (attempt as number) >= 1)) {
+    return Promise.reject(new Error("an attempt proof needs the attempt number"));
+  }
   return new Promise((resolve, reject) =>
-    pbkdf2(proofPassword(eventId, extra), SALTS[kind], rounds(perUnit, eventId), PROOF_BYTES, "sha256", (err, key) =>
+    pbkdf2(proofPassword(kind, e, attempt), SALTS[kind], rounds(perUnit, e), PROOF_BYTES, "sha256", (err, key) =>
       err ? reject(err) : resolve(key.toString("hex"))));
 }
 
