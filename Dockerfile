@@ -4,12 +4,17 @@
 # The dependencies (bcryptjs, undici) are plain JavaScript, so they are installed once on the
 # build machine's own platform and copied into both images: the ARM image needs no emulator
 # on an x86 builder (the final stage runs nothing).
-FROM --platform=$BUILDPLATFORM node:26-alpine AS deps
+#
+# The base image is pinned by digest (a tag can be moved): the multi-platform index of
+# node:26-alpine on 2026-12-05, which is 26.14.0-alpine3.25, as Docker Hub's tag API
+# (hub.docker.com/v2/repositories/library/node/tags/26-alpine) and
+# `docker buildx imagetools inspect node:26-alpine` both gave it. Update both lines together.
+FROM --platform=$BUILDPLATFORM node:26.14.0-alpine3.25@sha256:454d0b047f8c94058fee4e5c4c05c6ff84eb61989321c334cbb6f343f295a9eb AS deps
 WORKDIR /meter
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
 
-FROM node:26-alpine
+FROM node:26.14.0-alpine3.25@sha256:454d0b047f8c94058fee4e5c4c05c6ff84eb61989321c334cbb6f343f295a9eb
 ENV NODE_ENV=production
 WORKDIR /meter
 COPY package.json package-lock.json ./

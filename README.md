@@ -4,7 +4,7 @@ The lecturer-owned sidecar of the PXL Relay assignment. It holds every protected
 relay: the artificial work and its proofs, the daily budget (leased from the lecturer's
 services), the speed limits, the address check, signing, sending, linkcheck and the setup
 report. It runs on the same machine as each `api` and `deliverer` and listens on `127.0.0.1`
-only. The contract is `docs/meter-contract.md` in the relay repository.
+only. Its contract is section 11 of `docs/SPEC.md` in the relay repository.
 
 Students use this image as it is: a delivery or an intake proof that didn't come from the
 meter fails at the lecturer's receivers.
@@ -42,6 +42,9 @@ docker run -d --name meter --network host --restart unless-stopped \
   most about 15 s plus `DELIVERY_TIMEOUT_MS`, inside the deliverer's SQS visibility timeout
   (`DELIVERY_TIMEOUT_MS` + 30 s), so a message can't come back while its attempt is still on
   its way. A caller that hangs up before the request goes out also gets nothing sent.
+- `POST /v1/send` takes a seal only as bcrypt at cost 7 (`$2a$07$` from pgcrypto's
+  `gen_salt('bf', 7)`, or `$2b$07$`), as the lecturer's services check it; any other cost is
+  refused with `400` (since 0.3.3).
 - `POST /v1/linkcheck` takes `timeout_ms` as a whole number from 100 to 30000, default 5000
   when left out. Any other value is refused with `400` (before 0.3.2 it quietly became 5000).
 

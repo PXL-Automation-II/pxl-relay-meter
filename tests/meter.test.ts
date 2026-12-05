@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { readConfig } from "../src/config.ts";
 import { createMeter, type Meter } from "../src/meter.ts";
 import { verify } from "../src/signing.ts";
-import { checkSeal, computeProof, computeSeal } from "../src/work.ts";
+import { checkSeal, computeProof, computeSeal, SEAL_COST } from "../src/work.ts";
 
 const ROUNDS = { intake: 500, attempt: 500 };
 const open: Server[] = [];
@@ -69,7 +69,7 @@ async function meter(env: Record<string, string>, instanceType = "t3.small", pre
 const event = async (id = "evt_1") => ({
   event_id: id, event_type: "order.created", accepted_at: "2027-01-11T08:00:00.000Z", payload: { order: 1 },
   request_number: 1, is_replay: false, secret: "whsec_dGVzdHNlY3JldHRlc3RzZWNyZXQ=",
-  intake_proof: await computeProof("intake", id, "n", ROUNDS.intake), seal: await computeSeal(id, 4),
+  intake_proof: await computeProof("intake", id, "n", ROUNDS.intake), seal: await computeSeal(id, SEAL_COST),
 });
 
 describe("intake", () => {
@@ -174,6 +174,23 @@ describe("send", () => {
     const e = await event();
     expect((await call("POST", "/v1/send", { ...e, url: "http://example.com/", intake_proof: "" })).status).toBe(400);
     expect((await call("POST", "/v1/send", { ...e, url: "http://example.com/", seal: "x" })).status).toBe(400);
+  });
+
+  it("accepts a seal only at bcrypt cost 7, as the services check it", async () => {
+    const rcv = await receiver();
+    const { call } = await meter({ APP_ENV: "dev" }, "unknown");
+    const e = await event();
+    const send = (seal: string) => call("POST", "/v1/send", { ...e, url: `http://127.0.0.1:${rcv.port}/hook`, seal });
+    const salt = e.seal.slice(7); // the 53 characters after "$2b$07$"
+    expect(e.seal.slice(0, 7)).toBe("$2b$07$");
+    expect((await send(e.seal)).body).toMatchObject({ status: 200 });
+    expect((await send(`$2a$07$${salt}`)).body).toMatchObject({ status: 200 }); // pgcrypto's prefix
+    for (const bad of [await computeSeal("evt_1", 4), `$2b$04$${salt}`, `$2b$08$${salt}`, `$2b$10$${salt}`, `$2y$07$${salt}`, `$2x$07$${salt}`]) {
+      const r = await send(bad);
+      expect(r.status, bad).toBe(400);
+      expect(r.body.error).toMatch(/seal/);
+    }
+    expect(rcv.got).toHaveLength(2);
   });
 });
 

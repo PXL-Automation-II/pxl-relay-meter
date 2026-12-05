@@ -7,7 +7,7 @@ import { checkHostAtRegistration, postChecked } from "./http.ts";
 import { linkcheck } from "./linkcheck.ts";
 import { buildSetupReport, instanceType, ServiceReports } from "./setup.ts";
 import { compareVersions, METER_VERSION } from "./version.ts";
-import { computeProof, computeSeal, PROOF_PATTERN, ROUNDS_PER_UNIT, SEAL_COST, WaitGivenUp, WorkPool } from "./work.ts";
+import { computeProof, computeSeal, PROOF_PATTERN, ROUNDS_PER_UNIT, SEAL_COST, SEAL_PATTERN, WaitGivenUp, WorkPool } from "./work.ts";
 
 // The meter's HTTP API for the student's code (contract section 2), on 127.0.0.1 only.
 
@@ -143,7 +143,7 @@ export async function createMeter(o: MeterOptions): Promise<Meter> {
       requestNumber: requestNumber as number,
       isReplay: b["is_replay"] === true,
       intakeProof: str(b, "intake_proof", PROOF_PATTERN),
-      seal: str(b, "seal", /^\$2[aby]\$\d\d\$[./A-Za-z0-9]{53}$/),
+      seal: str(b, "seal", SEAL_PATTERN),
     };
 
     // The budget first: a refusal means nothing was sent, and the message stays queued.

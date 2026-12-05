@@ -7,9 +7,11 @@ import bcrypt from "bcryptjs";
 
 /**
  * Rounds per unit of work, per processor architecture, so that a unit costs about the same time
- * on both (calibrated 2026-12-04, Node 22, OpenSSL 3.5, one thread): 150,000 rounds take 122 ms
- * on a t3.small (x86) but 33.5 ms on a t4g.small (Graviton2 has SHA-256 instructions), so ARM
- * does 548,000 rounds per unit, about 122 ms as well. A proof checker accepts either count.
+ * on both: 150,000 rounds take 122 ms on a t3.small (x86) but 33.5 ms on a t4g.small (Graviton2
+ * has SHA-256 instructions), so ARM does 548,000 rounds per unit, about 122 ms as well. A proof
+ * checker accepts either count. Measured on 2026-12-04 with calibrate/bench.mjs, one thread, on
+ * Amazon Linux's Node 22 (v22.23.5, OpenSSL 3.5.8; see calibrate/results-2026-12-04.txt), not on
+ * the image's Node 26: PBKDF2 is OpenSSL's code in both, but the image itself was not timed.
  */
 export const ROUNDS_BY_ARCH = {
   x64: { intake: 150_000, attempt: 150_000 },
@@ -27,6 +29,12 @@ export const ROUNDS_PER_UNIT = roundsFor();
  * db.t4g.micro (cost 8 took 18.5 ms, cost 6 4.7 ms; calibrated 2026-12-04).
  */
 export const SEAL_COST = 7;
+/**
+ * A seal as /v1/send accepts it: bcrypt ($2a$ from pgcrypto, $2b$ from bcryptjs) at exactly
+ * SEAL_COST, as the lecturer's services check it. A cheaper cost would make the database's work
+ * cheaper (cost 4 is 8 times less), so it is refused.
+ */
+export const SEAL_PATTERN = new RegExp(`^\\$2[ab]\\$${String(SEAL_COST).padStart(2, "0")}\\$[./A-Za-z0-9]{53}$`);
 export const SALTS = { intake: "pxl-relay/intake/v1", attempt: "pxl-relay/attempt/v1" } as const;
 export const PROOF_BYTES = 16;
 export const POOL_SIZE = 2;
