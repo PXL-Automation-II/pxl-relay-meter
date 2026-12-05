@@ -6,11 +6,13 @@ import { createHash } from "node:crypto";
 // run (APP_ENV=dev, off AWS) may name another with SERVICES_URL, for tests.
 
 /**
- * To fill in before publishing: the CloudFront domain in front of the lecturer's services
- * (decision 74), once it is deployed (the lecturer's choice on 2026-12-05: no function URL in
- * between). Until then a build refuses to start outside a local development run.
+ * The CloudFront distribution in front of the lecturer's services (decision 74), live since
+ * 2026-12-05: /budget/lease, /linkcheck and the receivers /r/<rid>/<name> are all on it. It
+ * forwards only requests with x-amz-content-sha256 (POST and PUT) to the services' function
+ * URL, which can't be called directly. A build with something other than an http(s) URL here
+ * refuses to start outside a local development run.
  */
-export const LECTURER_SERVICES_URL = "PENDING: the CloudFront domain of decision 74";
+export const LECTURER_SERVICES_URL = "https://d2zns4lzagw7ij.cloudfront.net";
 
 /**
  * The student's key travels in its own header, never in Authorization or a URL (decisions 73

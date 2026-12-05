@@ -22,7 +22,8 @@ docker run -d --name meter --network host --restart unless-stopped \
 `-e METER_HOST=0.0.0.0 -p 127.0.0.1:8787:8787 -e APP_ENV=dev`.
 
 The lecturer's services (budget lease, linkcheck, receivers) are built into the image
-(`src/services.ts`). Outside a local development run the meter refuses to start without
+(`src/services.ts`): `https://d2zns4lzagw7ij.cloudfront.net` since 0.4.1. 0.4.0 had none
+built in and runs only as a local development run. Outside a local development run the meter refuses to start without
 `RECEIVER_KEY`, or with `SERVICES_URL` or `LINKCHECK_URL` on another address, and while the
 services can't be reached it grants nothing.
 
