@@ -1,3 +1,5 @@
+# syntax=docker/dockerfile:1
+# COPY --exclude below needs Dockerfile syntax 1.19 or later (docs.docker.com/reference/dockerfile).
 # The meter image (x86 and ARM: docker buildx build --platform linux/amd64,linux/arm64 ...).
 # Node 26 runs the TypeScript sources directly (type stripping): no build step.
 #
