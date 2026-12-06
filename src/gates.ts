@@ -11,8 +11,8 @@ export type GateNumbers = { events_per_s: number; deliveries_per_s: number };
  * take() waits for a token (in order of arrival); tryTake() answers at once.
  */
 export class RateGate {
-  readonly ratePerSecond: number;
-  readonly burst: number;
+  ratePerSecond: number;
+  burst: number;
   private tokens: number;
   private last: number;
   private tail: Promise<void> = Promise.resolve();
@@ -31,6 +31,18 @@ export class RateGate {
     const t = this.now();
     this.tokens = Math.min(this.burst, this.tokens + ((t - this.last) / 1000) * this.ratePerSecond);
     this.last = t;
+  }
+
+  /**
+   * A new rate and burst in place (M-16): the tokens saved so far count at the old rate, and the
+   * callers already waiting keep their places, so a change never adds a second full burst.
+   */
+  setRate(ratePerSecond: number, burst: number): void {
+    if (!(ratePerSecond > 0) || !(burst >= 1)) throw new Error("RateGate needs a rate above 0 and a burst of at least 1");
+    this.refill();
+    this.ratePerSecond = ratePerSecond;
+    this.burst = burst;
+    this.tokens = Math.min(this.tokens, burst);
   }
 
   /** Takes a token if there is one: 0. Otherwise nothing is taken and it returns the ms until the next one. */
@@ -88,22 +100,27 @@ export class Gates {
   events?: RateGate;
   deliveries?: RateGate;
 
-  constructor(on: boolean) {
+  private readonly onChange?: (from: GateNumbers, to: GateNumbers) => void;
+
+  constructor(on: boolean, onChange?: (from: GateNumbers, to: GateNumbers) => void) {
     this.on = on;
-    this.set(DEFAULT_GATES);
+    if (on) {
+      this.events = new RateGate(DEFAULT_GATES.events_per_s, Math.max(1, DEFAULT_GATES.events_per_s));
+      this.deliveries = new RateGate(DEFAULT_GATES.deliveries_per_s, Math.max(1, DEFAULT_GATES.deliveries_per_s));
+    }
+    this.onChange = onChange;
   }
 
-  /** New numbers from the services; a gate is only rebuilt when its number changed. */
+  /** New numbers from the services; a changed number changes its gate in place (M-16). */
   set(n: Partial<GateNumbers>): void {
     const ev = valid(n.events_per_s) ?? this.numbers.events_per_s;
     const dl = valid(n.deliveries_per_s) ?? this.numbers.deliveries_per_s;
-    if (!this.on) {
-      this.numbers = { events_per_s: ev, deliveries_per_s: dl };
-      return;
-    }
-    if (!this.events || ev !== this.numbers.events_per_s) this.events = new RateGate(ev, Math.max(1, ev));
-    if (!this.deliveries || dl !== this.numbers.deliveries_per_s) this.deliveries = new RateGate(dl, Math.max(1, dl));
+    const from = this.numbers;
+    if (ev === from.events_per_s && dl === from.deliveries_per_s) return;
+    if (ev !== from.events_per_s) this.events?.setRate(ev, Math.max(1, ev));
+    if (dl !== from.deliveries_per_s) this.deliveries?.setRate(dl, Math.max(1, dl));
     this.numbers = { events_per_s: ev, deliveries_per_s: dl };
+    this.onChange?.(from, this.numbers);
   }
 
   view(): GateNumbers | "off" {

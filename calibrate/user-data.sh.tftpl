@@ -2,13 +2,12 @@
 # Prints every result line, prefixed CALIBRATION, to the console log.
 exec > >(tee -a /dev/console) 2>&1
 echo "CALIBRATION start $(date -u +%FT%TZ) $(curl -s -H "X-aws-ec2-metadata-token: $(curl -s -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' http://169.254.169.254/latest/api/token)" http://169.254.169.254/latest/meta-data/instance-type)"
-dnf install -y nodejs22 >/dev/null 2>&1 || dnf install -y nodejs >/dev/null 2>&1
-NODE=$(command -v node-22 || command -v node)
-echo "CALIBRATION node $($NODE --version) openssl $($NODE -p process.versions.openssl)"
+# The bench runs in the meter's own base image (review M-11), the image's Node and OpenSSL.
+dnf install -y docker >/dev/null 2>&1 && systemctl start docker
 cat > /root/bench.mjs <<'BENCH'
 ${bench}
 BENCH
-$NODE /root/bench.mjs | sed 's/^/CALIBRATION /'
+docker run --rm -v /root/bench.mjs:/bench.mjs:ro '${node_image}' node /bench.mjs | sed 's/^/CALIBRATION /'
 
 %{ if db_host != "" ~}
 dnf install -y postgresql17 >/dev/null 2>&1 || dnf install -y postgresql16 >/dev/null 2>&1

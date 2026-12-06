@@ -19,12 +19,21 @@ blocked.addSubnet("198.51.100.0", 24, "ipv4");    // documentation
 blocked.addSubnet("203.0.113.0", 24, "ipv4");     // documentation
 blocked.addSubnet("224.0.0.0", 4, "ipv4");        // multicast
 blocked.addSubnet("240.0.0.0", 4, "ipv4");        // reserved, incl. 255.255.255.255
+blocked.addSubnet("192.88.99.0", 24, "ipv4");     // former 6to4 relay anycast (RFC 7526)
 // IPv6
 blocked.addAddress("::", "ipv6");                 // unspecified
 blocked.addSubnet("fe80::", 10, "ipv6");          // link-local
 blocked.addAddress("fd00:ec2::254", "ipv6");      // instance metadata over IPv6 (inside fc00::/7)
 blocked.addSubnet("ff00::", 8, "ipv6");           // multicast
 blocked.addSubnet("2001:db8::", 32, "ipv6");      // documentation
+blocked.addSubnet("fec0::", 10, "ipv6");          // site-local, deprecated (RFC 3879)
+// IPv6 ranges with an IPv4 address inside that the meter doesn't translate (review M-18): blocked
+// whole, so ::7f00:1 or 2002:7f00:1:: can't stand in for 127.0.0.1. (::1 is checked before these.)
+blocked.addSubnet("::", 96, "ipv6");              // IPv4-compatible, deprecated (RFC 4291 2.5.5.1)
+blocked.addSubnet("::ffff:0:0:0", 96, "ipv6");    // IPv4-translated (RFC 2765)
+blocked.addSubnet("64:ff9b:1::", 48, "ipv6");     // local-use IPv4/IPv6 translation (RFC 8215)
+blocked.addSubnet("2002::", 16, "ipv6");          // 6to4 (RFC 3056)
+blocked.addSubnet("2001::", 32, "ipv6");          // Teredo (RFC 4380)
 
 const priv = new BlockList();
 priv.addSubnet("10.0.0.0", 8, "ipv4");
@@ -58,6 +67,7 @@ export function classifyAddress(ip: string): AddressClass {
     if (v4) return classifyAddress(v4);
   }
   const type = family === 4 ? "ipv4" : "ipv6";
+  if (family === 6 && loop.check(bare, "ipv6")) return "private"; // ::1, inside ::/96 below
   if (blocked.check(bare, type)) return "blocked";
   if (priv.check(bare, type)) return "private";
   return "public";

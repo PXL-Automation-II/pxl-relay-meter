@@ -1,14 +1,15 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { BLOCK, Budget, FALLBACK, REFUSED_MS, UNREACHABLE_MS } from "../src/budget.ts";
+import { BLOCK, Budget, FALLBACK, REFUSED_MS, retryAfterMs, UNREACHABLE_MS } from "../src/budget.ts";
+import type { LeaseSetup } from "../src/setup.ts";
 
-function fakeServices(answer: (body: { kind: string; n: number }) => { status: number; body: unknown }) {
-  const calls: Array<{ kind: string; n: number; headers: Headers; raw: string; redirect?: string }> = [];
+function fakeServices(answer: (body: { kind: string; n: number }) => { status: number; body: unknown; headers?: Record<string, string>; raw?: string }) {
+  const calls: Array<{ kind: string; n: number; setup?: LeaseSetup; headers: Headers; raw: string; redirect?: string }> = [];
   const fetchImpl = (async (_url: string, init: RequestInit) => {
     const body = JSON.parse(init.body as string);
     calls.push({ ...body, headers: new Headers(init.headers), raw: init.body as string, redirect: init.redirect });
     const a = answer(body);
-    return new Response(JSON.stringify(a.body), { status: a.status });
+    return new Response(a.raw ?? JSON.stringify(a.body), { status: a.status, headers: a.headers });
   }) as unknown as typeof fetch;
   return { calls, fetchImpl };
 }
@@ -38,9 +39,9 @@ describe("the budget lease", () => {
     let t = 0;
     const s = fakeServices((b) => ({ status: 200, body: { kind: b.kind, granted: 0, used: 40_000, limit: 40_000 } }));
     const budget = new Budget({ ...base, fetchImpl: s.fetchImpl, now: () => t });
-    expect(await budget.take("events")).toEqual({ ok: false, retryAfterS: REFUSED_MS / 1000 });
+    expect(await budget.take("events")).toEqual({ ok: false, retryAfterS: REFUSED_MS / 1000, reason: "budget" });
     t += 30_000;
-    expect(await budget.take("events")).toEqual({ ok: false, retryAfterS: 30 });
+    expect(await budget.take("events")).toEqual({ ok: false, retryAfterS: 30, reason: "budget" });
     expect(s.calls).toHaveLength(1);
     t += 30_000;
     await budget.take("events");
@@ -56,7 +57,7 @@ describe("the budget lease", () => {
       throw Object.assign(new Error("fetch failed"), { cause: { code: "ECONNREFUSED" } });
     }) as unknown as typeof fetch;
     const budget = new Budget({ ...base, fetchImpl, now: () => t });
-    expect(await budget.take("events")).toEqual({ ok: false, retryAfterS: UNREACHABLE_MS / 1000 });
+    expect(await budget.take("events")).toEqual({ ok: false, retryAfterS: UNREACHABLE_MS / 1000, reason: "services_unavailable" });
     expect(budget.view().events).toMatchObject({ stock: 0, source: "services", error: expect.stringContaining("ECONNREFUSED") });
     expect((await budget.take("events")).ok).toBe(false);
     expect(asked).toBe(1);
@@ -91,5 +92,90 @@ describe("the budget lease", () => {
     await budget.take("events");
     expect(seen).toEqual([{ events_per_s: 5, deliveries_per_s: 8 }]);
     expect(budget.minVersion).toBe("0.4.0");
+  });
+
+  it("sends the meter's setup with every lease (contract 0.4.2)", async () => {
+    const setup: LeaseSetup = { meter_version: "0.4.2", app_env: "prod", on_aws: true, gates: true, arch: "arm64", env_flags: [] };
+    const s = fakeServices((b) => ({ status: 200, body: { kind: b.kind, granted: b.n } }));
+    const budget = new Budget({ ...base, fetchImpl: s.fetchImpl, setup: () => setup });
+    await budget.take("attempts");
+    expect(s.calls[0]!.setup).toEqual(setup);
+    // The services' answer to a setup they refuse: 403 with a reason, nothing granted.
+    const no = new Budget({ ...base, setup: () => ({ ...setup, app_env: "dev" }),
+      fetchImpl: fakeServices(() => ({ status: 403, body: { error: "app_env is dev" } })).fetchImpl });
+    expect(await no.take("events")).toMatchObject({ ok: false, reason: "services_unavailable", retryAfterS: 60 });
+    expect(no.view().events.error).toContain("app_env is dev");
+  });
+
+  it("survives a malformed lease answer, also in a background refill: no unhandled rejection (M-12)", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (e: unknown) => unhandled.push(e);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      for (const raw of ["null", "[]", "7", '"x"', "{}"]) {
+        const b = new Budget({ ...base, fetchImpl: fakeServices(() => ({ status: 200, body: null, raw })).fetchImpl });
+        expect((await b.take("events")).ok, raw).toBe(false);
+      }
+      // The first lease grants 15 (below REFILL_BELOW), the background refill gets "null".
+      let n = 0;
+      const b2 = new Budget({ ...base, fetchImpl: fakeServices((b) => ({ status: 200, body: null, raw: n++ === 0 ? JSON.stringify({ kind: b.kind, granted: 15 }) : "null" })).fetchImpl });
+      expect((await b2.take("events")).ok).toBe(true);
+      await new Promise((r) => setTimeout(r, 50));
+      expect(n).toBe(2);
+      expect(b2.view().events.error).toMatch(/not a lease answer/);
+      // A throwing onAnswer is caught too.
+      const b3 = new Budget({ ...base, onAnswer: () => { throw new Error("boom"); }, fetchImpl: fakeServices((b) => ({ status: 200, body: { kind: b.kind, granted: 5 } })).fetchImpl });
+      expect(await b3.take("events")).toMatchObject({ ok: false, reason: "services_unavailable" });
+      expect(b3.view().events.error).toMatch(/boom/);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+    expect(unhandled).toEqual([]);
+  });
+
+  it("tells a WAF or kill-switch 401/429 apart from a used-up budget, and honours Retry-After (M-14)", async () => {
+    let t = 0;
+    const waf = fakeServices(() => ({ status: 429, body: { message: "Too many requests" }, headers: { "retry-after": "120" } }));
+    const b = new Budget({ ...base, fetchImpl: waf.fetchImpl, now: () => t });
+    expect(await b.take("events")).toEqual({ ok: false, retryAfterS: 120, reason: "services_unavailable" });
+    t += 61_000;
+    expect((await b.take("events")).ok).toBe(false);
+    expect(waf.calls).toHaveLength(1); // still inside the 120 s
+    const denied = new Budget({ ...base, fetchImpl: fakeServices(() => ({ status: 401, body: {} })).fetchImpl });
+    expect(await denied.take("attempts")).toMatchObject({ ok: false, reason: "services_unavailable" });
+    expect(retryAfterMs("5", 0)).toBe(5000);
+    expect(retryAfterMs("999999", 0)).toBe(900_000);
+    expect(retryAfterMs(new Date(30_000).toUTCString(), 0)).toBe(30_000);
+    expect(retryAfterMs("soon", 0)).toBeUndefined();
+    expect(retryAfterMs(null, 0)).toBeUndefined();
+  });
+
+  it("reads refused and min_version_from: outdated only once min_version takes effect (M-14)", async () => {
+    let t = Date.parse("2027-01-10T00:00:00Z");
+    const s = fakeServices((b) => ({ status: 200, body: { kind: b.kind, granted: 100, min_version: "9.0.0", min_version_from: "2027-01-11T00:00:00Z" } }));
+    const b = new Budget({ ...base, fetchImpl: s.fetchImpl, now: () => t });
+    await b.take("events");
+    expect(b.minVersionFrom).toBe("2027-01-11T00:00:00Z");
+    expect(b.outdated()).toBe(false);
+    t = Date.parse("2027-01-11T00:00:01Z");
+    expect(b.outdated()).toBe(true);
+    const old = new Budget({ ...base, fetchImpl: fakeServices((x) => ({ status: 200, body: { kind: x.kind, granted: 0, refused: "meter 0.4.2 is below 9.0.0" } })).fetchImpl });
+    expect(await old.take("events")).toMatchObject({ ok: false, reason: "services_unavailable" });
+    expect(old.view().events.error).toBe("meter 0.4.2 is below 9.0.0");
+  });
+
+  it("lets a burst beyond one block wait for the next lease instead of answering budget (M-14)", async () => {
+    const s = fakeServices((b) => ({ status: 200, body: { kind: b.kind, granted: b.n } }));
+    const budget = new Budget({ ...base, fetchImpl: s.fetchImpl });
+    const takes = await Promise.all(Array.from({ length: 150 }, () => budget.take("events")));
+    expect(takes.filter((t) => t.ok)).toHaveLength(150);
+    expect(s.calls).toHaveLength(2);
+  });
+
+  it("reads at most 64 KB of a services answer", async () => {
+    const huge = JSON.stringify({ kind: "events", granted: 100, pad: "x".repeat(200_000) });
+    const b = new Budget({ ...base, fetchImpl: fakeServices(() => ({ status: 200, body: null, raw: huge })).fetchImpl });
+    expect(await b.take("events")).toMatchObject({ ok: false, reason: "services_unavailable" });
+    expect(b.view().events.error).toMatch(/not JSON/);
   });
 });

@@ -12,6 +12,16 @@ import bcrypt from "bcryptjs";
  * checker accepts either count. Measured on 2026-12-04 with calibrate/bench.mjs, one thread, on
  * Amazon Linux's Node 22 (v22.23.5, OpenSSL 3.5.8; see calibrate/results-2026-12-04.txt), not on
  * the image's Node 26: PBKDF2 is OpenSSL's code in both, but the image itself was not timed.
+ *
+ * What this parity covers (review M-11): the time of one unit on one thread, not the throughput
+ * of the pool of 2. A t3.small's 2 vCPUs are the two hyperthreads of one core, so two threads
+ * there reach 11.6 units a second, while a t4g.small's are 2 real cores: 14.6 units a second at
+ * 548,000 rounds (53.33 a second at 150,000), about 26% more capacity on ARM. Parity at pool 2
+ * would take more rounds on ARM, not fewer: 150,000 x 53.33 / 11.6, about 690,000.
+ * Changing the ARM count changes what the lecturer's proof checkers accept, so it waits for a new
+ * calibration (calibrate/ now runs the bench in the meter's own image and prints the count for
+ * parity at pool 2). Both instance families run in unlimited mode in the Learner Lab: work above
+ * the baseline spends CPU credits, and surplus credits are billed to the student's budget.
  */
 export const ROUNDS_BY_ARCH = {
   x64: { intake: 150_000, attempt: 150_000 },
@@ -39,6 +49,12 @@ export const SEAL_PATTERN = new RegExp(`^\\$2[ab]\\$${String(SEAL_COST).padStart
 export const SALTS = { intake: "pxl-relay/intake/v2", attempt: "pxl-relay/attempt/v2" } as const;
 export const PROOF_BYTES = 16;
 export const POOL_SIZE = 2;
+/**
+ * The most pieces of work that wait for a place (M-06): beyond it a call is refused at once
+ * (429 rate) instead of joining a queue that can only grow. At about 16 units a second on 2
+ * threads, 256 waiting pieces are about the 15 s a caller may wait (PRE_SEND_LIMIT_MS).
+ */
+export const MAX_QUEUE = 256;
 
 export type ProofKind = keyof typeof SALTS;
 
@@ -82,6 +98,14 @@ export function computeProof(kind: ProofKind, e: WorkInput, perUnit: number, att
 
 export const PROOF_PATTERN = /^[0-9a-f]{32}$/;
 
+/**
+ * bcryptjs is plain JavaScript: a seal runs on the main thread, not on libuv's pool like PBKDF2
+ * (review M-24). At cost 7 one seal holds the event loop for about 10 ms (measured 2026-12-06 on a
+ * laptop with Node 26: 24 ms at worst in 20 seals; bcryptjs yields with setImmediate only after
+ * 100 ms of work). Only students who moved the database's work to the app tier call
+ * POST /v1/seal, and the work pool lets at most 2 run at a time, so it is documented, not moved
+ * to a worker thread.
+ */
 export function computeSeal(eventId: string, cost: number): Promise<string> {
   return bcrypt.hash(eventId, cost);
 }
@@ -91,18 +115,21 @@ export function checkSeal(eventId: string, seal: string): Promise<boolean> {
 }
 
 /**
- * A fixed pool: at most `size` pieces of work at the same time, the rest wait in order.
- * 2 matches the 2 vCPUs of every allowed instance size, so a process can't buy more work
- * per second than its machine has.
+ * A fixed pool: at most `size` pieces of work at the same time, the rest wait in order, at most
+ * `maxQueue` of them. 2 matches the 2 vCPUs of every allowed instance size, so a process can't
+ * buy more work per second than its machine has. (PBKDF2 itself runs on libuv's thread pool,
+ * which has 4 threads by default; this pool is what keeps it to 2 at a time.)
  */
 export class WorkPool {
   readonly size: number;
+  readonly maxQueue: number;
   private active = 0;
   private readonly waiting: Array<() => void> = [];
 
-  constructor(size: number = POOL_SIZE) {
+  constructor(size: number = POOL_SIZE, maxQueue: number = MAX_QUEUE) {
     if (!(size >= 1)) throw new Error("WorkPool needs a size of at least 1");
     this.size = size;
+    this.maxQueue = maxQueue;
   }
 
   get stats(): { size: number; active: number; queued: number } {
@@ -111,7 +138,8 @@ export class WorkPool {
 
   /**
    * Runs `fn` when a place is free. Waiting for the place gives up with WaitGivenUp after
-   * `maxWaitMs` or when `signal` is aborted; work that has started always finishes.
+   * `maxWaitMs`, when `signal` is aborted, or at once when `maxQueue` are already waiting;
+   * work that has started always finishes.
    */
   async run<T>(fn: () => Promise<T>, o: { maxWaitMs?: number; signal?: AbortSignal } = {}): Promise<T> {
     if (this.active >= this.size) await this.place(o);
@@ -129,6 +157,7 @@ export class WorkPool {
   private place(o: { maxWaitMs?: number; signal?: AbortSignal }): Promise<void> {
     return new Promise<void>((resolve, reject) => {
       if (o.signal?.aborted) return reject(new WaitGivenUp("the caller has gone"));
+      if (this.waiting.length >= this.maxQueue) return reject(new WaitGivenUp(`${this.maxQueue} pieces of work are already waiting`));
       const quit = (why: string) => () => {
         const i = this.waiting.indexOf(handOver);
         if (i >= 0) this.waiting.splice(i, 1);

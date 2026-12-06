@@ -1,4 +1,10 @@
+# Only package.json, package-lock.json and src/ go into the image (review M-22).
 node_modules
 tests
+calibrate
+.terraform
+*.tfstate*
+*.tfplan
+*.md
 .git
 .env*

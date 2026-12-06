@@ -4,8 +4,9 @@
 # CPU only, no network load. Each instance prints its results to its console log, read with
 #   aws ec2 get-console-output --instance-id <id> --latest --output text
 # G99 can't run it (its organisation policy denies EC2), so it runs in a Learner Lab
-# account (credentials from get-aws-creds.cmd in profile default) for about 20 minutes, then
-# terraform destroy.
+# account (credentials from get-aws-creds.cmd in profile default) for about 20 minutes:
+#   terraform apply -var expected_account=<the lab account id>
+# then terraform destroy with the same -var, and delete the plan and state files it leaves.
 
 terraform {
   required_version = ">= 1.10"
@@ -22,9 +23,14 @@ variable "profile" {
 }
 
 variable "expected_account" {
-  description = "The Learner Lab account it runs in: the stack refuses to run anywhere else"
+  description = "The Learner Lab account it runs in (no default: give it with -var): the stack refuses to run anywhere else"
   type        = string
-  default     = "725059112739"
+}
+
+variable "node_image" {
+  description = "The meter's base image, as pinned in the Dockerfile: the bench runs in it"
+  type        = string
+  default     = "node:26.14.0-alpine3.25@sha256:454d0b047f8c94058fee4e5c4c05c6ff84eb61989321c334cbb6f343f295a9eb"
 }
 
 data "aws_caller_identity" "current" {
@@ -105,6 +111,9 @@ resource "aws_security_group" "db" {
   }
 }
 
+# The password reaches the bench instance in its user data (readable through the instance
+# metadata service on that instance and by account principals with ec2:DescribeInstanceAttribute):
+# accepted for a stack of about 20 minutes with outbound-only instances, destroyed after the run.
 resource "random_password" "db" {
   length  = 24
   special = false
@@ -153,9 +162,10 @@ resource "aws_instance" "bench" {
   }
   user_data_replace_on_change = true
   user_data = templatefile("${path.module}/user-data.sh.tftpl", {
-    bench   = local.bench
-    db_host = each.value.db ? aws_db_instance.db.address : ""
-    db_pass = each.value.db ? random_password.db.result : ""
+    bench      = local.bench
+    node_image = var.node_image
+    db_host    = each.value.db ? aws_db_instance.db.address : ""
+    db_pass    = each.value.db ? random_password.db.result : ""
   })
   tags = { Name = "pxl-relay-calibrate-${each.key}" }
 }
