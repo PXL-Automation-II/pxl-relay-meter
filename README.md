@@ -19,7 +19,7 @@ agreed with the lecturer's services.
 docker run -d --name meter --network host --restart unless-stopped \
   --read-only --cap-drop=ALL --security-opt no-new-privileges \
   -e RECEIVER_KEY=... -e APP_ENV=prod -e ALLOWED_PRIVATE_TARGET=10.0.1.23:9000 \
-  ghcr.io/<owner>/pxl-relay-meter:0.4.2
+  ghcr.io/pxl-automation-ii/pxl-relay-meter:0.4.2
 ```
 
 The meter writes no files, so it runs with a read-only file system, no Linux capabilities and no
