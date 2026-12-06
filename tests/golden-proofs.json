@@ -1,0 +1,69 @@
+{
+  "about": "Golden proof vectors (review S-P-22): the same file in pxl-relay-meter tests/golden-proofs.json and in the services repo; both test their own proof code against it. Salts pxl-relay/intake/v2 and pxl-relay/attempt/v2, PBKDF2-HMAC-SHA256, 16 bytes hex; attempt proofs for webhook-attempt 3. Made 2026-12-06 with meter 0.4.2 and checked against the services proof.ts.",
+  "salts": {
+    "intake": "pxl-relay/intake/v2",
+    "attempt": "pxl-relay/attempt/v2"
+  },
+  "vectors": [
+    {
+      "event_id": "evt_golden_a",
+      "nonce": "nonce_golden_0",
+      "units": 0.6,
+      "rounds_per_unit": 150000,
+      "rounds": 90000,
+      "attempt": 3,
+      "intake_proof": "129decab76ef5f561dce564ae9a52ee9",
+      "attempt_proof": "ece8db10fba8c7d5c381919b8dfecd5e"
+    },
+    {
+      "event_id": "evt_golden_a",
+      "nonce": "nonce_golden_0",
+      "units": 0.6,
+      "rounds_per_unit": 548000,
+      "rounds": 328800,
+      "attempt": 3,
+      "intake_proof": "87b1357d4a8cafb768a04421fa22d274",
+      "attempt_proof": "57dcc5864fa4315fe1432abfa7c6372d"
+    },
+    {
+      "event_id": "evt_golden_b",
+      "nonce": "nonce_golden_8",
+      "units": 1.5,
+      "rounds_per_unit": 150000,
+      "rounds": 225000,
+      "attempt": 3,
+      "intake_proof": "2c1f7a4b1e5967fa9e234bf3e9eeb48c",
+      "attempt_proof": "aff121cea795b511c41edc75b9d02039"
+    },
+    {
+      "event_id": "evt_golden_b",
+      "nonce": "nonce_golden_8",
+      "units": 1.5,
+      "rounds_per_unit": 548000,
+      "rounds": 822000,
+      "attempt": 3,
+      "intake_proof": "5b17b638a1f3b05e900cb3107e37aeac",
+      "attempt_proof": "101fc27f6c5c90e8632fb13e0ddc2f07"
+    },
+    {
+      "event_id": "evt_golden_0",
+      "nonce": "",
+      "units": 0.6,
+      "rounds_per_unit": 150000,
+      "rounds": 90000,
+      "attempt": 3,
+      "intake_proof": "c487b122289880efde8e5ff04f2a3ada",
+      "attempt_proof": "a53b716f7080a772e604fa5f5814b653"
+    },
+    {
+      "event_id": "evt_golden_0",
+      "nonce": "",
+      "units": 0.6,
+      "rounds_per_unit": 548000,
+      "rounds": 328800,
+      "attempt": 3,
+      "intake_proof": "379e1d55f2bef8d6c413b45b4ad24dc5",
+      "attempt_proof": "0c0c3ab500acf236098f7825b5baea4c"
+    }
+  ]
+}
