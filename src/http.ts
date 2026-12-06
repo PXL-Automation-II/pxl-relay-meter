@@ -1,6 +1,6 @@
 import { lookup as dnsLookup, type LookupAddress } from "node:dns";
-import { isIP } from "node:net";
-import { Agent, fetch, type Dispatcher } from "undici";
+import { isIP, type LookupFunction } from "node:net";
+import { Agent, fetch, type Dispatcher, type Headers as UndiciHeaders } from "undici";
 import { addressAllowed, type Reach } from "./addresses.ts";
 
 // Outgoing HTTP with SSRF protection at connect time: the address check sits in the DNS
@@ -17,10 +17,8 @@ export class AddressNotAllowedError extends Error {
   }
 }
 
-type LookupCallback = (err: Error | null, address: string | LookupAddress[], family?: number) => void;
-
-function checkedLookup(reach: Reach) {
-  return (hostname: string, options: { all?: boolean; family?: number }, cb: LookupCallback) => {
+function checkedLookup(reach: Reach): LookupFunction {
+  return (hostname, options, cb) => {
     dnsLookup(hostname, { family: options.family ?? 0, all: true }, (err, addresses) => {
       if (err) return cb(err, []);
       const bad = addresses.find((a) => !addressAllowed(a.address, reach));
@@ -37,7 +35,7 @@ const agents = new Map<Reach, Dispatcher>();
 function agentFor(reach: Reach): Dispatcher {
   let a = agents.get(reach);
   if (!a) {
-    a = new Agent({ connect: { lookup: checkedLookup(reach) } as never });
+    a = new Agent({ connect: { lookup: checkedLookup(reach) } });
     agents.set(reach, a);
   }
   return a;
@@ -51,7 +49,7 @@ export function checkLiteralHost(url: URL, reach: Reach): void {
 
 export interface PostResult {
   status?: number;
-  headers?: Headers;
+  headers?: UndiciHeaders;
   /** The first `maxBodyBytes` of the response body. */
   bodyStart?: string;
   error?: string;
@@ -59,7 +57,8 @@ export interface PostResult {
   blockedAddress?: string;
 }
 
-async function readStart(body: ReadableStream<Uint8Array> | null, max: number): Promise<string> {
+/** The first `max` bytes of a body as text (the rest is never read), or "" without one. */
+export async function readStart(body: ReadableStream<Uint8Array> | null, max: number): Promise<string> {
   if (!body) return "";
   const reader = body.getReader();
   const chunks: Uint8Array[] = [];
@@ -91,8 +90,8 @@ export async function postChecked(
       signal: AbortSignal.timeout(opts.timeoutMs),
       dispatcher: agentFor(opts.reach),
     });
-    const bodyStart = await readStart(res.body as ReadableStream<Uint8Array> | null, opts.maxBodyBytes).catch(() => "");
-    return { status: res.status, headers: res.headers as unknown as Headers, bodyStart };
+    const bodyStart = await readStart(res.body, opts.maxBodyBytes).catch(() => "");
+    return { status: res.status, headers: res.headers, bodyStart };
   } catch (err) {
     const e = err as Error & { cause?: Error & { code?: string } };
     const blocked = err instanceof AddressNotAllowedError ? err : e.cause instanceof AddressNotAllowedError ? e.cause : undefined;

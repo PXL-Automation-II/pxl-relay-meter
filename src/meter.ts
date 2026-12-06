@@ -1,13 +1,14 @@
+import { randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { Budget, type Kind } from "./budget.ts";
-import { onLecturerServices, privateAllowedFor, reachFor, type Config } from "./config.ts";
+import { Budget, type Kind, type Log, type Take } from "./budget.ts";
+import { checkOutsideLocalDev, privateAllowedFor, reachFor, sameHost, type Config } from "./config.ts";
 import { deliveryBody, deliveryHeaders, RESPONSE_START_BYTES } from "./delivery.ts";
-import { Gates } from "./gates.ts";
-import { checkHostAtRegistration, postChecked } from "./http.ts";
+import { Gates, RateGate } from "./gates.ts";
+import { AddressNotAllowedError, checkHostAtRegistration, checkLiteralHost, postChecked } from "./http.ts";
 import { linkcheck } from "./linkcheck.ts";
 import { contentSha256 } from "./services.ts";
-import { buildSetupReport, detectHost, ServiceReports } from "./setup.ts";
-import { compareVersions, METER_VERSION } from "./version.ts";
+import { detectHost, Setup } from "./setup.ts";
+import { METER_VERSION } from "./version.ts";
 import { computeProof, computeSeal, PROOF_PATTERN, ROUNDS_PER_UNIT, SEAL_COST, SEAL_PATTERN, WaitGivenUp, WorkPool } from "./work.ts";
 
 // The meter's HTTP API for the student's code (contract section 2), on 127.0.0.1 only.
@@ -15,20 +16,30 @@ import { computeProof, computeSeal, PROOF_PATTERN, ROUNDS_PER_UNIT, SEAL_COST, S
 export const MAX_BODY_BYTES = 1024 * 1024;
 
 /**
- * The most a send may spend before its request goes out: the budget lease, the speed limit and
- * the wait for the work pool (not the work itself). Beyond it the meter answers 429 "rate" and
- * sends nothing, so one attempt takes at most about this plus DELIVERY_TIMEOUT_MS and stays inside
- * the deliverer's SQS visibility timeout (DELIVERY_TIMEOUT_MS + 30 s): a message never comes back
- * while its attempt is still on its way.
+ * The most a call may spend before its request goes out (a send) or its work starts (an intake,
+ * a seal): the budget lease, the speed limit and the wait for the work pool (not the work
+ * itself). Beyond it the meter answers 429 "rate" and sends nothing, so one attempt takes at most
+ * about this plus DELIVERY_TIMEOUT_MS and stays inside the deliverer's SQS visibility timeout
+ * (DELIVERY_TIMEOUT_MS + 30 s): a message never comes back while its attempt is still on its way.
  */
 export const PRE_SEND_LIMIT_MS = 15_000;
-/** retry_after_s of a send given up at PRE_SEND_LIMIT_MS. */
+/** retry_after_s of a call given up at PRE_SEND_LIMIT_MS. */
 export const BUSY_RETRY_AFTER_S = 5;
 /** POST /v1/linkcheck: timeout_ms when the call leaves it out, and its range. */
 export const LINKCHECK_TIMEOUT = { default: 5000, min: 100, max: 30_000 } as const;
+/**
+ * The meter asks the lecturer's linkcheck at most this often (M-07): linkcheck shares the
+ * student's key with the leases, and the WAF allows 3,000 calls per key per 5 minutes. A call
+ * waits at most maxWaitMs for its turn, inside the 5 s the relay's client adds to timeout_ms.
+ */
+export const LINKCHECK_RATE = { perSecond: 2, burst: 5, maxWaitMs: 4000 } as const;
+/** webhook-attempt counts every request of a delivery, 429s included; far below this. */
+export const MAX_REQUEST_NUMBER = 10_000;
 const ID_PATTERN = /^[\x21-\x7e]{1,200}$/;
 /** The webhook-relay-nonce the event arrived with: 0 to 200 printable ASCII characters. */
 const NONCE_PATTERN = /^[\x21-\x7e]{0,200}$/;
+/** accepted_at as the relay sends it (Date.toISOString), or any ISO 8601 time with a zone. */
+const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/;
 
 export interface MeterOptions {
   config: Config;
@@ -40,8 +51,16 @@ export interface MeterOptions {
   instanceType?: string;
   /** For tests, with instanceType: whether the machine is on AWS (the image detects it: setup.ts detectHost). */
   onAws?: boolean;
+  /** For tests: the speed limits on or off whatever the run (the image: on unless a local development run). */
+  gatesOn?: boolean;
+  /** For tests: the processor architecture the report shows (the image: process.arch). */
+  arch?: string;
+  /** For tests: the boot id (the image: a random UUID at every start). */
+  bootId?: string;
   fetchImpl?: typeof fetch;
   now?: () => number;
+  /** Structured logs of state changes (main.ts: JSON lines on stdout). */
+  log?: Log;
 }
 
 export interface Meter {
@@ -49,6 +68,7 @@ export interface Meter {
   budget: Budget;
   gates: Gates;
   pool: WorkPool;
+  setup: Setup;
 }
 
 type Answer = { status: number; body: unknown; headers?: Record<string, string> };
@@ -58,11 +78,19 @@ class BadRequest extends Error {}
 const ok = (body: unknown): Answer => ({ status: 200, body });
 const tooMany = (reason: string, retryAfterS: number): Answer =>
   ({ status: 429, body: { reason, retry_after_s: retryAfterS }, headers: { "retry-after": String(retryAfterS) } });
+/** A budget refusal as the caller sees it; a used-up receiver allowance is "receiver_budget". */
+const refusal = (t: Exclude<Take, { ok: true }>, receiver = false): Answer =>
+  tooMany(receiver && t.reason === "budget" ? "receiver_budget" : t.reason, t.retryAfterS);
 
 function str(b: Record<string, unknown>, key: string, pattern?: RegExp): string {
   const v = b[key];
   if (typeof v !== "string" || (pattern && !pattern.test(v))) throw new BadRequest(`${key} is missing or not valid`);
   return v;
+}
+
+/** The event's nonce: optional, "" when left out. */
+function nonceOf(b: Record<string, unknown>): string {
+  return b["nonce"] === undefined ? "" : str(b, "nonce", NONCE_PATTERN);
 }
 
 function httpUrl(raw: unknown): URL {
@@ -99,6 +127,7 @@ async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> 
 export async function createMeter(o: MeterOptions): Promise<Meter> {
   const c = o.config;
   const now = o.now ?? Date.now;
+  const log: Log = o.log ?? (() => {});
   const rounds = o.roundsPerUnit ?? ROUNDS_PER_UNIT;
   const sealCost = o.sealCost ?? SEAL_COST;
   const preSendLimitMs = o.preSendLimitMs ?? PRE_SEND_LIMIT_MS;
@@ -111,45 +140,67 @@ export async function createMeter(o: MeterOptions): Promise<Meter> {
   // LINKCHECK_URL) and has an allowance of its own. On AWS, APP_ENV=dev changes none of that
   // (decision 72): a machine with its metadata service switched off is still on AWS.
   const localDev = c.appEnv === "dev" && !onAws;
-  if (!localDev) {
-    if (c.lecturerServices === undefined) throw new Error("on AWS the meter needs the lecturer's services built in: use the published image");
-    if (c.receiverKey === undefined) throw new Error("on AWS the meter needs RECEIVER_KEY");
-    onLecturerServices("SERVICES_URL", c.servicesUrl, c.lecturerServices);
-    onLecturerServices("LINKCHECK_URL", c.linkcheckUrl, c.lecturerServices);
-  }
+  if (!localDev) checkOutsideLocalDev(c);
   const servicesUrl = localDev ? (c.servicesUrl ?? c.lecturerServices) : c.lecturerServices;
   const linkcheckUrl = c.linkcheckUrl ?? (localDev || servicesUrl === undefined ? undefined : `${servicesUrl}/linkcheck`);
-  const gates = new Gates(!localDev);
+  const gates = new Gates(o.gatesOn ?? !localDev, (from, to) => log("speed limits changed", { from, to }));
   const pool = new WorkPool();
-  const reports = new ServiceReports();
+  const setup = new Setup(c, { instanceType: instance, onAws, arch: o.arch ?? process.arch }, o.bootId ?? randomUUID(), () => gates.view());
   const budget = new Budget({
-    servicesUrl, receiverKey: c.receiverKey, localAllowance: localDev, fetchImpl: o.fetchImpl, now,
+    servicesUrl, receiverKey: c.receiverKey, localAllowance: localDev, fetchImpl: o.fetchImpl, now, log,
+    setup: () => setup.leaseSetup(),
     onAnswer: (a) => { if (a.gates) gates.set(a.gates); },
   });
-  const servicesHost = servicesUrl ? new URL(servicesUrl).host : undefined;
-  const setup = () => buildSetupReport(c, instance, onAws, gates.view(), reports.view());
+  const linkcheckGate = new RateGate(LINKCHECK_RATE.perSecond, LINKCHECK_RATE.burst);
+  const servicesBase = servicesUrl ? new URL(servicesUrl) : undefined;
+  /** The lecturer's receivers: the services' host and port, also written with a trailing dot (M-17). */
+  const toServices = (url: URL) => servicesBase !== undefined && sameHost(url, servicesBase);
 
-  async function intake(b: Record<string, unknown>): Promise<Answer> {
+  /** `gone` is aborted when the caller hangs up: then no work starts. */
+  async function intake(b: Record<string, unknown>, gone: AbortSignal): Promise<Answer> {
+    const arrived = now();
     const eventId = str(b, "event_id", ID_PATTERN);
-    const nonce = b["nonce"] === undefined ? "" : str(b, "nonce", NONCE_PATTERN);
+    const nonce = nonceOf(b);
     const wait = gates.events?.tryTake() ?? 0;
     if (wait > 0) return tooMany("rate", Math.max(1, Math.ceil(wait / 1000)));
     const t = await budget.take("events");
-    if (!t.ok) return tooMany("budget", t.retryAfterS);
-    const started = now();
-    const proof = await pool.run(() => computeProof("intake", { eventId, nonce }, rounds.intake));
-    return ok({ proof, waited_ms: now() - started });
+    if (!t.ok) return refusal(t);
+    // The same limit as a send (M-06): beyond it, or when the caller has gone, no work starts
+    // and the budget goes back.
+    const left = preSendLimitMs - (now() - arrived);
+    const giveUp = (): Answer => {
+      budget.giveBack("events");
+      return tooMany("rate", BUSY_RETRY_AFTER_S);
+    };
+    if (left <= 0 || gone.aborted) return giveUp();
+    let workStarted = 0;
+    let proof: string;
+    try {
+      proof = await pool.run(() => {
+        workStarted = now();
+        return computeProof("intake", { eventId, nonce }, rounds.intake);
+      }, { maxWaitMs: left, signal: gone });
+    } catch (err) {
+      if (err instanceof WaitGivenUp) return giveUp();
+      throw err;
+    }
+    // waited_ms: from arrival to the answer, the lease and the work included; work_ms: the work alone (M-13).
+    const end = now();
+    return ok({ proof, waited_ms: end - arrived, work_ms: end - workStarted });
   }
 
   /** `gone` is aborted when the caller hangs up: then nothing is sent. */
   async function send(b: Record<string, unknown>, gone: AbortSignal): Promise<Answer> {
     const arrived = now();
     const url = httpUrl(b["url"]);
+    if (url.username !== "" || url.password !== "") throw new BadRequest("url must not hold a user name or password");
     const eventId = str(b, "event_id", ID_PATTERN);
-    const acceptedAt = new Date(str(b, "accepted_at"));
+    const acceptedAt = new Date(str(b, "accepted_at", ISO_TIME));
     if (Number.isNaN(acceptedAt.getTime())) throw new BadRequest("accepted_at is not a date");
     const requestNumber = b["request_number"];
-    if (!Number.isInteger(requestNumber) || (requestNumber as number) < 1) throw new BadRequest("request_number must be 1 or more");
+    if (!Number.isInteger(requestNumber) || (requestNumber as number) < 1 || (requestNumber as number) > MAX_REQUEST_NUMBER) {
+      throw new BadRequest(`request_number must be a whole number from 1 to ${MAX_REQUEST_NUMBER}`);
+    }
     if (b["is_replay"] !== undefined && typeof b["is_replay"] !== "boolean") throw new BadRequest("is_replay must be true or false");
     const r = {
       url: url.href,
@@ -161,39 +212,53 @@ export async function createMeter(o: MeterOptions): Promise<Meter> {
       requestNumber: requestNumber as number,
       isReplay: b["is_replay"] === true,
       // The nonce the event arrived with: it sets the size of the work, as at intake.
-      nonce: b["nonce"] === undefined ? "" : str(b, "nonce", NONCE_PATTERN),
+      nonce: nonceOf(b),
       intakeProof: str(b, "intake_proof", PROOF_PATTERN),
       seal: str(b, "seal", SEAL_PATTERN),
     };
+    const reach = reachFor(url, c.allowedPrivateTarget, localDev);
+    // An IP address that may not be reached is answered before any budget or work is spent (M-15).
+    try {
+      checkLiteralHost(url, reach);
+    } catch (err) {
+      if (!(err instanceof AddressNotAllowedError)) throw err;
+      return ok({ error: err.message, blocked_address: err.address, waited_ms: 0, work_ms: 0, duration_ms: 0 });
+    }
+    const receiver = toServices(url);
 
     // The budget first: a refusal means nothing was sent, and the message stays queued.
     const taken: Kind[] = [];
+    const giveBack = () => {
+      for (const k of taken.splice(0)) budget.giveBack(k);
+    };
     const a = await budget.take("attempts");
-    if (!a.ok) return tooMany("budget", a.retryAfterS);
+    if (!a.ok) return refusal(a);
     taken.push("attempts");
-    if (servicesHost !== undefined && url.host === servicesHost) {
+    if (receiver) {
       const rc = await budget.take("receiver");
       if (!rc.ok) {
-        for (const k of taken) budget.giveBack(k);
-        return tooMany("receiver_budget", rc.retryAfterS);
+        giveBack();
+        return refusal(rc, true);
       }
+      taken.push("receiver");
     }
 
     // Too long a wait, or a caller that has gone: nothing is sent and the budget goes back.
     const left = () => preSendLimitMs - (now() - arrived);
     const giveUp = (): Answer => {
-      for (const k of taken) budget.giveBack(k);
+      giveBack();
       return tooMany("rate", BUSY_RETRY_AFTER_S);
     };
-    const started = now();
+    // The leases may already have taken the whole limit (each up to 3 s).
+    if (left() <= 0 || gone.aborted) return giveUp();
     if (gates.deliveries && !(await gates.deliveries.take({ maxWaitMs: left(), signal: gone }))) return giveUp();
-    const workStarted = now();
+    let workStarted = 0;
     let attemptProof: string;
     try {
-      attemptProof = await pool.run(
-        () => computeProof("attempt", { eventId, nonce: r.nonce }, rounds.attempt, r.requestNumber),
-        { maxWaitMs: left(), signal: gone },
-      );
+      attemptProof = await pool.run(() => {
+        workStarted = now();
+        return computeProof("attempt", { eventId, nonce: r.nonce }, rounds.attempt, r.requestNumber);
+      }, { maxWaitMs: left(), signal: gone });
     } catch (err) {
       if (err instanceof WaitGivenUp) return giveUp();
       throw err;
@@ -203,32 +268,40 @@ export async function createMeter(o: MeterOptions): Promise<Meter> {
     const body = deliveryBody(r);
     const sendStarted = now();
     const res = await postChecked(r.url, {
-      headers: {
-        ...deliveryHeaders(r, body, attemptProof, setup(), Math.floor(now() / 1000)),
+      headers: deliveryHeaders(
+        r, body, attemptProof, setup.headers(), Math.floor(now() / 1000),
         // The lecturer's receivers sit behind CloudFront's origin access control (decision 74).
-        ...(url.host === servicesHost ? { "x-amz-content-sha256": contentSha256(body) } : {}),
-      },
+        receiver ? { "x-amz-content-sha256": contentSha256(body) } : {},
+      ),
       body,
       timeoutMs: c.deliveryTimeoutMs,
-      reach: reachFor(url, c.allowedPrivateTarget, localDev),
+      reach,
       maxBodyBytes: RESPONSE_START_BYTES,
     });
+    // A name that resolved to an address that isn't allowed: nothing left the machine (M-15).
+    if (res.blockedAddress !== undefined) giveBack();
     return ok({
       status: res.status,
       error: res.error,
       blocked_address: res.blockedAddress,
       retry_after: res.headers?.get("retry-after") ?? undefined,
       body_start: res.bodyStart,
-      // waited_ms: everything before the request went out (the gate and the work); not the endpoint's time.
-      waited_ms: sendStarted - started,
+      // waited_ms: everything before the request went out (the leases, the gate and the work),
+      // from the call's arrival (M-13); not the endpoint's time.
+      waited_ms: sendStarted - arrived,
       work_ms: workMs,
       duration_ms: now() - sendStarted,
     });
   }
 
-  async function seal(b: Record<string, unknown>): Promise<Answer> {
+  async function seal(b: Record<string, unknown>, gone: AbortSignal): Promise<Answer> {
     const eventId = str(b, "event_id", ID_PATTERN);
-    return ok({ seal: await pool.run(() => computeSeal(eventId, sealCost)) });
+    try {
+      return ok({ seal: await pool.run(() => computeSeal(eventId, sealCost), { maxWaitMs: preSendLimitMs, signal: gone }) });
+    } catch (err) {
+      if (err instanceof WaitGivenUp) return tooMany("rate", BUSY_RETRY_AFTER_S);
+      throw err;
+    }
   }
 
   async function checkUrl(b: Record<string, unknown>): Promise<Answer> {
@@ -237,7 +310,7 @@ export async function createMeter(o: MeterOptions): Promise<Meter> {
     return ok(address === undefined ? { allowed: true } : { allowed: false, address });
   }
 
-  async function check(b: Record<string, unknown>): Promise<Answer> {
+  async function check(b: Record<string, unknown>, gone: AbortSignal): Promise<Answer> {
     const url = httpUrl(b["url"]);
     // Left out: the default. Given: a whole number in range, as the relay's settings require of
     // LINKCHECK_TIMEOUT_MS; anything else is refused rather than quietly replaced.
@@ -252,21 +325,27 @@ export async function createMeter(o: MeterOptions): Promise<Meter> {
     if (!linkcheckUrl || !c.receiverKey) {
       return ok({ kind: "unavailable", error: "LINKCHECK_URL or RECEIVER_KEY not set", duration_ms: 0 });
     }
-    const r = await linkcheck({ url: linkcheckUrl, timeoutMs, receiverKey: c.receiverKey, setup: setup() }, url.href);
+    if (!(await linkcheckGate.take({ maxWaitMs: LINKCHECK_RATE.maxWaitMs, signal: gone }))) {
+      return ok({ kind: "unavailable", error: `the meter asks linkcheck at most ${LINKCHECK_RATE.perSecond} times a second: try again`, duration_ms: 0 });
+    }
+    const r = await linkcheck({
+      url: linkcheckUrl, timeoutMs, receiverKey: c.receiverKey, headers: setup.headers(), setup: setup.leaseSetup(), now,
+    }, url.href);
     const { durationMs, ...rest } = r;
     return ok({ ...rest, duration_ms: durationMs });
   }
 
   function health(): Answer {
-    const outdated = budget.minVersion !== undefined && compareVersions(METER_VERSION, budget.minVersion) < 0;
     return ok({
       version: METER_VERSION,
+      boot_id: setup.bootId,
       min_version: budget.minVersion ?? null,
-      outdated,
+      min_version_from: budget.minVersionFrom ?? null,
+      outdated: budget.outdated(),
       instance_type: instance,
       gates: gates.view(),
       budget: budget.view(),
-      work: { ...pool.stats, arch: process.arch, rounds_per_unit: rounds },
+      work: { ...pool.stats, arch: o.arch ?? process.arch, rounds_per_unit: rounds },
     });
   }
 
@@ -275,18 +354,18 @@ export async function createMeter(o: MeterOptions): Promise<Meter> {
     const key = `${req.method} ${path}`;
     switch (key) {
       case "GET /healthz": return health();
-      case "GET /v1/setup": return ok(setup().report);
+      case "GET /v1/setup": return ok(setup.report());
       case "PUT /v1/setup": {
         const b = await readJson(req);
-        const err = reports.put(b["service"], b["settings"]);
-        if (err) throw new BadRequest(err);
-        return ok(setup().report);
+        const refused = setup.put(b["service"], b["settings"]);
+        if (refused) return { status: refused.status, body: { error: refused.error } };
+        return ok(setup.report());
       }
-      case "POST /v1/intake": return intake(await readJson(req));
+      case "POST /v1/intake": return intake(await readJson(req), gone);
       case "POST /v1/send": return send(await readJson(req), gone);
-      case "POST /v1/seal": return seal(await readJson(req));
+      case "POST /v1/seal": return seal(await readJson(req), gone);
       case "POST /v1/check-url": return checkUrl(await readJson(req));
-      case "POST /v1/linkcheck": return check(await readJson(req));
+      case "POST /v1/linkcheck": return check(await readJson(req), gone);
       default: return { status: 404, body: { error: `no route ${key}` } };
     }
   }
@@ -298,13 +377,31 @@ export async function createMeter(o: MeterOptions): Promise<Meter> {
       if (!res.writableFinished) gone.abort();
     });
     route(req, gone.signal)
-      .catch((err: unknown): Answer => err instanceof BadRequest
-        ? { status: 400, body: { error: err.message } }
-        : { status: 500, body: { error: (err as Error).message } })
+      .catch((err: unknown): Answer => {
+        if (err instanceof BadRequest) return { status: 400, body: { error: err.message } };
+        log("call failed", { call: `${req.method} ${req.url}`, error: (err as Error)?.message ?? String(err) });
+        return { status: 500, body: { error: (err as Error)?.message ?? String(err) } };
+      })
       .then((a) => {
+        if (res.destroyed) return;
         res.writeHead(a.status, { "content-type": "application/json", ...a.headers });
         res.end(JSON.stringify(a.body));
       });
   });
-  return { server, budget, gates, pool };
+  return { server, budget, gates, pool, setup };
+}
+
+/**
+ * Stops the meter: no new connections, idle ones closed at once, and after `deadlineMs` the
+ * calls still running too (M-21; Node's server.close waits for every open connection).
+ */
+export function shutdown(server: Server, deadlineMs: number): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => server.closeAllConnections(), deadlineMs);
+    server.close(() => {
+      clearTimeout(timer);
+      resolve();
+    });
+    server.closeIdleConnections();
+  });
 }

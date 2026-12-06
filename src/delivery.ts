@@ -1,4 +1,3 @@
-import type { SetupReport } from "./setup.ts";
 import { sign } from "./signing.ts";
 import { USER_AGENT } from "./version.ts";
 
@@ -34,8 +33,14 @@ export function deliveryBody(r: Pick<DeliveryRequest, "eventId" | "eventType" | 
   return JSON.stringify({ id: r.eventId, type: r.eventType, timestamp: r.acceptedAt.toISOString(), data: r.payload });
 }
 
+/**
+ * The headers of one attempt. `setupHeaders` (webhook-relay-meter and webhook-relay-setup) come
+ * last (M-05): the setup report is the largest header, and AWS WAF inspects only the first 8 KB
+ * of a request's headers, so the others stay inside it. `extra` comes just before them.
+ */
 export function deliveryHeaders(
-  r: DeliveryRequest, body: string, attemptProof: string, setup: SetupReport, nowSeconds: number,
+  r: DeliveryRequest, body: string, attemptProof: string, setupHeaders: Record<string, string>, nowSeconds: number,
+  extra: Record<string, string> = {},
 ): Record<string, string> {
   const headers: Record<string, string> = {
     "content-type": "application/json",
@@ -48,11 +53,10 @@ export function deliveryHeaders(
     [PROOF_HEADERS.intake]: r.intakeProof,
     [PROOF_HEADERS.attempt]: attemptProof,
     [PROOF_HEADERS.seal]: r.seal,
-    ...setup.headers,
   };
   if (r.isReplay) headers["webhook-replay"] = "true";
   // The nonce sets the size of the work: a receiver that can't derive it (not the lecturer's
   // producer's event) needs it to check the proofs.
   if (r.nonce !== "") headers[NONCE_HEADER] = r.nonce;
-  return headers;
+  return { ...headers, ...extra, ...setupHeaders };
 }
