@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { RateGate } from "../src/gates.ts";
+import { Gates, RateGate } from "../src/gates.ts";
 import { WaitGivenUp, WorkPool } from "../src/work.ts";
 
 describe("the speed limit's queue", () => {
@@ -76,5 +76,50 @@ describe("the work pool's queue", () => {
     const first = pool.run(hold(20));
     expect(await pool.run(hold(1), { maxWaitMs: 1000 })).toBe("done");
     await first;
+  });
+});
+
+describe("a change of the speed limits (M-16)", () => {
+  it("changes the rate in place: no second full burst, waiters keep their places", () => {
+    let t = 0;
+    const gate = new RateGate(10, 10, () => t);
+    for (let i = 0; i < 10; i++) expect(gate.tryTake()).toBe(0); // the burst used up
+    gate.setRate(20, 20);
+    expect(gate.tryTake()).toBeGreaterThan(0); // nothing saved up: no new burst
+    t += 100; // 100 ms at the new rate: 2 tokens
+    expect(gate.tryTake()).toBe(0);
+    expect(gate.tryTake()).toBe(0);
+    expect(gate.tryTake()).toBeGreaterThan(0);
+    // A lower burst cuts what was saved.
+    t += 10_000;
+    gate.setRate(2, 2);
+    expect([gate.tryTake(), gate.tryTake(), gate.tryTake() > 0]).toEqual([0, 0, true]);
+  });
+
+  it("keeps the same gate objects when the services send new numbers, and reports the change", () => {
+    const changes: unknown[] = [];
+    const g = new Gates(true, (from, to) => changes.push({ from, to }));
+    const events = g.events;
+    g.set({ events_per_s: 3 });
+    g.set({ events_per_s: 3 }); // unchanged: nothing reported
+    expect(g.events).toBe(events);
+    expect(g.events!.ratePerSecond).toBe(3);
+    expect(changes).toEqual([{ from: { events_per_s: 10, deliveries_per_s: 10 }, to: { events_per_s: 3, deliveries_per_s: 10 } }]);
+    const off = new Gates(false);
+    off.set({ deliveries_per_s: 4 });
+    expect(off.view()).toBe("off");
+    expect(off.deliveries).toBeUndefined();
+  });
+});
+
+describe("the work pool's bound (M-06)", () => {
+  it("refuses at once when maxQueue pieces already wait", async () => {
+    const pool = new WorkPool(1, 2);
+    const hold = () => new Promise<string>((r) => setTimeout(() => r("done"), 50));
+    const running = [pool.run(hold), pool.run(hold), pool.run(hold)];
+    const started = Date.now();
+    await expect(pool.run(hold)).rejects.toThrow(/2 pieces of work are already waiting/);
+    expect(Date.now() - started).toBeLessThan(40);
+    expect(await Promise.all(running)).toEqual(["done", "done", "done"]);
   });
 });
